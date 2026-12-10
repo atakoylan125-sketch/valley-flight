@@ -1,0 +1,73 @@
+{
+  "name": "My first terrain",
+  "generator": "terrabanana",
+  "worldSizeMetres": 34000,
+  "heightRangeMetres": 7125,
+  "height": {
+    "file": "height_16bit.png",
+    "raw": "height.r16",
+    "size": 2048,
+    "encoding": "uint16, 0 = lowest, 65535 = lowest + heightRangeMetres",
+    "rawByteOrder": "little-endian",
+    "workingGrid": 2048,
+    "note": "working grid"
+  },
+  "normal": {
+    "file": "normal.png",
+    "convention": "tangent space, OpenGL (+Y), image up = north"
+  },
+  "masks": {
+    "size": 2048,
+    "wear": "hydraulic erosion removed material",
+    "deposit": "sediment and talus",
+    "flow": "log water accumulation",
+    "occlusion": "ambient occlusion (white = open)",
+    "slope": "0..1 = 0..90 degrees",
+    "water": "from the painted layout"
+  },
+  "engineHints": {
+    "unrealZScale": 1391.602,
+    "metresPerPixel": 16.602
+  },
+  "prompt": {
+    "preset": "alpine",
+    "style": "temperate alpine mountains and valleys in summer",
+    "resolution": "4K",
+    "thinking": "high",
+    "seed": 22347
+  },
+  "shape": {
+    "heightRes": 2048,
+    "detailSigma": 24,
+    "erosion": {
+      "enabled": true,
+      "strength": 0.7,
+      "droplets": 400000,
+      "thermal": 0.4,
+      "talusDeg": 38
+    }
+  },
+  "diagnostics": {
+    "depthOnLegendPct": 28.91,
+    "depthFromHuePct": 71.08,
+    "depthUnreadablePct": 0.01,
+    "depthCodesUsed": 1737,
+    "normalSign": [
+      1,
+      1
+    ],
+    "normalSignCorr": [
+      0.706,
+      0.676
+    ],
+    "transferPositiveBands": 1,
+    "depthNormalAgreement": 0.917,
+    "detailScale": 0.004651180571993312,
+    "detailStdPctOfRelief": 2.11,
+    "waterSource": "mask"
+  },
+  "stats": {
+    "slopeMedianDeg": 14.3,
+    "slopeP95Deg": 45.9
+  }
+}

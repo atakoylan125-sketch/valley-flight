@@ -4,14 +4,19 @@ import * as THREE from "./vendor/three/three.module.min.js";
 // TUNING CONSTANTS — adjust gameplay feel, world scale, and placement here
 // ============================================================================
 const CONFIG = {
-  // Terrain folder: "./terrain/test" for synthetic test terrain, "./terrain" for real TerraBanana export
-  TERRAIN_DIR: "./terrain/test",
-  HEIGHT_BYTE_ORDER: "little", // "little" | "big" (TerraBanana .r16 endianness; verify via H debug view)
+  // Terrain folder: "./terrain" for real TerraBanana export, "./terrain/test" for synthetic test terrain
+  TERRAIN_DIR: "./terrain",
+  COLOR_MAP_FILE: "colour_satellite.jpg", // TerraBanana colour map ("color.png" for test terrain)
+  HEIGHT_BYTE_ORDER: "little", // Confirmed in terrain.json & terrabanana src/export/bundle.js:45,62
 
-  // World dimensions
+  // Real-world dimensions from terrain.json (worldSizeMetres = 34000, heightRangeMetres = 7125)
+  TERRAIN_WORLD_METRES: 34000,
+  TERRAIN_HEIGHT_METRES: 7125,
+
+  // Game world scale (preserves exact 7125 / 34000 real relief ratio -> matches normal.png 1:1)
   WORLD_SIZE: 2400,            // X and Z span in world units
-  HEIGHT_SCALE: 420,           // Max elevation (uint16 = 65535) in world units
-  MAX_MESH_SEGMENTS: 511,      // Cap render mesh at 512x512 vertices for 60 fps (collision uses full .r16)
+  HEIGHT_SCALE: 2400 * (7125 / 34000), // ~502.94 world units (uint16 = 65535)
+  MAX_MESH_SEGMENTS: 511,      // Cap render mesh at 512x512 vertices for 60 fps (collision uses full 2048x2048 .r16)
 
   // Flight model (smooth, slightly floaty alpine glider feel)
   FLIGHT_SPEED: 70,            // Constant forward speed (world units / sec)
@@ -36,17 +41,18 @@ const CONFIG = {
   CAMERA_SMOOTHING: 6.5,
   CAMERA_TERRAIN_MARGIN: 8.5,  // Camera is always clamped above terrain + this margin
 
-  // Lighting & normal map
-  SUN_DIRECTION: { x: -0.58, y: 0.40, z: -0.71 },
+  // Lighting & normal map (OpenGL +Y = north confirmed in terrabanana src/export/bundle.js:20-29,63)
+  SUN_DIRECTION: { x: 0.42, y: 0.44, z: -0.79 },
   NORMAL_MAP_STRENGTH: 1.0,
-  NORMAL_MAP_FLIP_Y: false,    // Set true if a normal map uses DirectX (-G) convention
+  NORMAL_MAP_FLIP_Y: false,
 
   // Start & finish positions in normalized map UV coordinates:
   //   u: 0 = West (-X), 1 = East (+X)
   //   v: 0 = North (-Z, top edge), 1 = South (+Z, bottom edge)
-  // Use the M debug map (click anywhere on it) to read exact { u, v } coordinates!
-  START_POS: { u: 0.470, v: 0.920, altitudeOffset: 44, headingRad: 0 },
-  FINISH_POS: { u: 0.530, v: 0.080, altitudeOffset: 54, radius: 44 },
+  // Longest low valley crossing the map: West volcanic canyon mouth -> East glacial delta valley
+  // (threads between the northern alpine peaks and the central terracotta massif, max floor ~29% of peak height)
+  START_POS: { u: 0.070, v: 0.340, altitudeOffset: 105, headingRad: -Math.PI / 2 },
+  FINISH_POS: { u: 0.895, v: 0.275, altitudeOffset: 56, radius: 48, yawRad: Math.PI / 2 },
 };
 
 // ============================================================================
@@ -570,6 +576,7 @@ function createFinishRing() {
 
   finishCenter.set(world.x, centerY, world.z);
   group.position.copy(finishCenter);
+  group.rotation.y = CONFIG.FINISH_POS.yawRad || 0;
   return group;
 }
 
@@ -695,29 +702,35 @@ function distPointToSegment(p, a, b) {
 // ============================================================================
 function renderHeightDebugCanvas() {
   if (!heightData || gridSize === 0) return;
-  debugHeightCanvas.width = gridSize;
-  debugHeightCanvas.height = gridSize;
+  const viewSize = Math.min(gridSize, 512);
+  debugHeightCanvas.width = viewSize;
+  debugHeightCanvas.height = viewSize;
   const ctx = debugHeightCanvas.getContext("2d");
-  const img = ctx.createImageData(gridSize, gridSize);
+  const img = ctx.createImageData(viewSize, viewSize);
   const out = img.data;
   const ceilU16 = Math.round(maxU16 * CONFIG.CLOUD_CEILING_RATIO);
 
-  for (let i = 0; i < heightData.length; i++) {
-    // Raw upper 8 bits of uint16 so endianness or range errors are immediately visible
-    const gray = heightData[i] >> 8;
-    const o = i * 4;
-    out[o] = gray;
-    out[o + 1] = gray;
-    out[o + 2] = gray;
-    out[o + 3] = 255;
+  for (let y = 0; y < viewSize; y++) {
+    const sy = Math.floor((y / viewSize) * gridSize);
+    const rowOff = sy * gridSize;
+    for (let x = 0; x < viewSize; x++) {
+      const sx = Math.floor((x / viewSize) * gridSize);
+      // Raw upper 8 bits of uint16 so endianness or range errors are immediately visible
+      const gray = heightData[rowOff + sx] >> 8;
+      const o = (y * viewSize + x) * 4;
+      out[o] = gray;
+      out[o + 1] = gray;
+      out[o + 2] = gray;
+      out[o + 3] = 255;
+    }
   }
   ctx.putImageData(img, 0, 0);
 
   debugHeightMeta.textContent =
     `File: ${CONFIG.TERRAIN_DIR}/height.r16 (${heightByteLength.toLocaleString()} B)\n` +
     `Grid: ${gridSize}×${gridSize} | Endian: ${CONFIG.HEIGHT_BYTE_ORDER}-endian uint16\n` +
-    `Range: ${minU16}..${maxU16} (max ${maxTerrainHeight.toFixed(1)} u)\n` +
-    `Cloud ceiling (${Math.round(CONFIG.CLOUD_CEILING_RATIO * 100)}%): ${cloudCeilingY.toFixed(1)} u (u16 ${ceilU16})`;
+    `Scale: ${CONFIG.TERRAIN_WORLD_METRES} m × ${CONFIG.TERRAIN_HEIGHT_METRES} m relief (max ${maxTerrainHeight.toFixed(1)} u)\n` +
+    `Range: ${minU16}..${maxU16} | Cloud ceiling (${Math.round(CONFIG.CLOUD_CEILING_RATIO * 100)}%): ${cloudCeilingY.toFixed(1)} u (u16 ${ceilU16})`;
 }
 
 function renderMapDebugCanvas() {
@@ -760,7 +773,8 @@ function renderMapDebugCanvas() {
   ctx.stroke();
   ctx.fillStyle = "#ffffff";
   ctx.font = "bold 11px ui-monospace, monospace";
-  ctx.fillText("START", sx + 10, sy + 4);
+  ctx.textAlign = "left";
+  ctx.fillText("START", Math.max(6, sx - 14), sy + 20);
 
   // Finish marker (gold)
   const fx = CONFIG.FINISH_POS.u * w;
@@ -771,7 +785,14 @@ function renderMapDebugCanvas() {
   ctx.lineWidth = 3;
   ctx.stroke();
   ctx.fillStyle = "#ffe59e";
-  ctx.fillText("FINISH", fx + 11, fy + 4);
+  if (fx > w * 0.72) {
+    ctx.textAlign = "right";
+    ctx.fillText("FINISH", fx - 12, fy + 4);
+  } else {
+    ctx.textAlign = "left";
+    ctx.fillText("FINISH", fx + 12, fy + 4);
+  }
+  ctx.textAlign = "left";
 
   // Aircraft marker (cyan chevron showing live position & heading)
   const craftUv = worldToUv(craftPos.x, craftPos.z);
@@ -1044,6 +1065,25 @@ async function init() {
   try {
     loadingText.textContent = `Loading ${CONFIG.TERRAIN_DIR}/height.r16 & shaders…`;
 
+    // Read terrain.json if present so height scale matches real-world worldSizeMetres / heightRangeMetres
+    try {
+      const metaRes = await fetch(`${CONFIG.TERRAIN_DIR}/terrain.json`);
+      if (metaRes.ok) {
+        const meta = await metaRes.json();
+        if (meta.worldSizeMetres && meta.heightRangeMetres) {
+          CONFIG.TERRAIN_WORLD_METRES = meta.worldSizeMetres;
+          CONFIG.TERRAIN_HEIGHT_METRES = meta.heightRangeMetres;
+          CONFIG.HEIGHT_SCALE = CONFIG.WORLD_SIZE * (meta.heightRangeMetres / meta.worldSizeMetres);
+        }
+        if (meta.height && meta.height.rawByteOrder === "big-endian") {
+          CONFIG.HEIGHT_BYTE_ORDER = "big";
+        }
+      }
+    } catch {
+      // Optional for synthetic test terrain
+    }
+
+    const colorUrl = `${CONFIG.TERRAIN_DIR}/${CONFIG.COLOR_MAP_FILE}`;
     const texLoader = new THREE.TextureLoader();
     const [
       skyShaderSrc,
@@ -1067,9 +1107,9 @@ async function init() {
         return r.text();
       }),
       loadHeightfieldR16(`${CONFIG.TERRAIN_DIR}/height.r16`),
-      loadTextureOptional(texLoader, `${CONFIG.TERRAIN_DIR}/color.png`, true),
+      loadTextureOptional(texLoader, colorUrl, true),
       loadTextureOptional(texLoader, `${CONFIG.TERRAIN_DIR}/normal.png`, false),
-      loadImageOptional(`${CONFIG.TERRAIN_DIR}/color.png`),
+      loadImageOptional(colorUrl),
     ]);
 
     mapBackdropImage = backdropImg;

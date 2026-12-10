@@ -1,5 +1,10 @@
 vendor/shader-skills/
+vendor/terrabanana/
 shader-art-coding/
 terrain/test/
+terrain/height_16bit.png
+terrain/masks/
+terrain/source/
+*.zip
 node_modules/
 .DS_Store
