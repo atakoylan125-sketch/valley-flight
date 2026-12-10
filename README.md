@@ -5,7 +5,7 @@
 
 I painted a mountain range. Nano Banana 3 on fal turned it into terrain. Then I tried not to crash into it.
 
-**Play:** _[Play link coming soon]()_
+**Play:** https://atakoylan125-sketch.github.io/valley-flight/
 
 ## Controls
 
