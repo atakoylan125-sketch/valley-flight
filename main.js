@@ -53,6 +53,12 @@ const CONFIG = {
   NORMAL_MAP_STRENGTH: 1.0,
   NORMAL_MAP_FLIP_Y: false,
 
+  // Performance & rendering
+  MAX_PIXEL_RATIO: 1.5,          // Cap Retina DPR at 1.5 (cuts 4x pixel load to 2.25x with sharp edges)
+  ADAPTIVE_RES_MIN: 0.7,         // Adaptive resolution lower bound (0.7..1.0 of capped DPR)
+  ADAPTIVE_RES_MAX: 1.0,
+  TARGET_FRAME_MS: 16.67,        // 60 fps target
+
   // Default demo route (West volcanic canyon mouth -> East glacial delta valley)
   START_POS: { u: 0.070, v: 0.340, altitudeOffset: 105, headingRad: -Math.PI / 2 },
   FINISH_POS: { u: 0.895, v: 0.275, altitudeOffset: 56, radius: 48, yawRad: Math.PI / 2 },
@@ -317,13 +323,81 @@ function loadImageOptional(url) {
 // ============================================================================
 const isCaptureMode = new URLSearchParams(window.location.search).get("capture") === "v1.1";
 
+let adaptiveScale = 1.0;
+let adaptiveFramesSeen = 0;
+let adaptiveUptimeSec = 0;
+let emaFrameMs = 16.67;
+let slowAccumSec = 0;
+let fastAccumSec = 0;
+let lastAdaptiveChangeSec = -10;
+
+function getCappedDpr() {
+  return Math.min(window.devicePixelRatio || 1, CONFIG.MAX_PIXEL_RATIO);
+}
+function getEffectiveDpr() {
+  return isCaptureMode ? 1 : getCappedDpr() * adaptiveScale;
+}
+function applyEffectiveResolution() {
+  if (isCaptureMode) return;
+  renderer.setPixelRatio(getEffectiveDpr());
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+}
+function updateAdaptiveResolution(rawDtMs) {
+  if (isCaptureMode || rawDtMs <= 0 || rawDtMs > 250) return;
+  adaptiveFramesSeen += 1;
+  // Skip first 12 frames of initial shader compilation / upload
+  if (adaptiveFramesSeen <= 12) return;
+
+  const dtSec = rawDtMs / 1000;
+  adaptiveUptimeSec += dtSec;
+  const inStartup = adaptiveUptimeSec < 4.0;
+  const alpha = inStartup ? 0.20 : 0.08;
+  emaFrameMs += (rawDtMs - emaFrameMs) * alpha;
+
+  const downThreshold = CONFIG.TARGET_FRAME_MS * 1.16; // ~19.3 ms (< 52 fps)
+  // On 60 Hz VSync, locked 60 fps reports ~16.67 ms, so allow scale-up when solidly holding >= 57.5 fps
+  const upThreshold = CONFIG.TARGET_FRAME_MS * 1.045;  // ~17.4 ms
+
+  if (emaFrameMs > downThreshold) {
+    slowAccumSec += dtSec;
+    fastAccumSec = 0;
+  } else if (emaFrameMs < upThreshold) {
+    fastAccumSec += dtSec;
+    slowAccumSec = Math.max(0, slowAccumSec - dtSec * 0.5);
+  } else {
+    slowAccumSec = Math.max(0, slowAccumSec - dtSec * 0.25);
+    fastAccumSec = Math.max(0, fastAccumSec - dtSec * 0.25);
+  }
+
+  const cooldown = inStartup ? 0.45 : 1.5;
+  if (adaptiveUptimeSec - lastAdaptiveChangeSec < cooldown) return;
+
+  const downHold = inStartup ? 0.35 : 0.75;
+  if (slowAccumSec >= downHold && adaptiveScale > CONFIG.ADAPTIVE_RES_MIN + 0.001) {
+    const step = emaFrameMs > 28 ? 0.15 : 0.10;
+    adaptiveScale = clamp(adaptiveScale - step, CONFIG.ADAPTIVE_RES_MIN, CONFIG.ADAPTIVE_RES_MAX);
+    applyEffectiveResolution();
+    slowAccumSec = 0;
+    fastAccumSec = 0;
+    emaFrameMs = CONFIG.TARGET_FRAME_MS;
+    lastAdaptiveChangeSec = adaptiveUptimeSec;
+  } else if (fastAccumSec >= 2.2 && adaptiveScale < CONFIG.ADAPTIVE_RES_MAX - 0.001) {
+    adaptiveScale = clamp(adaptiveScale + 0.05, CONFIG.ADAPTIVE_RES_MIN, CONFIG.ADAPTIVE_RES_MAX);
+    applyEffectiveResolution();
+    slowAccumSec = 0;
+    fastAccumSec = 0;
+    emaFrameMs = CONFIG.TARGET_FRAME_MS;
+    lastAdaptiveChangeSec = adaptiveUptimeSec;
+  }
+}
+
 const renderer = new THREE.WebGLRenderer({
   canvas,
   antialias: true,
   powerPreference: "high-performance",
   preserveDrawingBuffer: isCaptureMode,
 });
-renderer.setPixelRatio(isCaptureMode ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+renderer.setPixelRatio(getEffectiveDpr());
 renderer.setSize(isCaptureMode ? 1920 : window.innerWidth, isCaptureMode ? 1080 : window.innerHeight, !isCaptureMode);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.NoToneMapping;
@@ -349,8 +423,26 @@ scene.add(new THREE.HemisphereLight(0x9ec0e8, 0x3b483d, 0.95));
 
 let skyUniforms = null;
 let cloudUniforms = null;
+let cloudUpsampleUniforms = null;
 let terrainUniforms = null;
 let catUniforms = null;
+
+// Half-resolution offscreen render target & mini-scene for volumetric clouds (4x fewer cloud pixels)
+let cloudScene = null;
+let cloudVolPlane = null;
+let cloudRT = null;
+const _drawBufSize = new THREE.Vector2();
+
+function ensureCloudRTSize() {
+  if (!cloudRT || !cloudUpsampleUniforms) return;
+  renderer.getDrawingBufferSize(_drawBufSize);
+  const hw = Math.max(1, Math.round(_drawBufSize.x * 0.5));
+  const hh = Math.max(1, Math.round(_drawBufSize.y * 0.5));
+  if (cloudRT.width !== hw || cloudRT.height !== hh) {
+    cloudRT.setSize(hw, hh);
+  }
+  cloudUpsampleUniforms.uResolution.value.set(Math.max(_drawBufSize.x, 1), Math.max(_drawBufSize.y, 1));
+}
 
 let terrainShaderSrcCached = "";
 let ringShaderSrcCached = "";
@@ -410,7 +502,8 @@ function buildCloudMaterial(bundledCloudsGlsl) {
   };
   return new THREE.ShaderMaterial({
     glslVersion: THREE.GLSL3,
-    transparent: true,
+    transparent: false,
+    depthTest: false,
     depthWrite: false,
     side: THREE.DoubleSide,
     uniforms: cloudUniforms,
@@ -434,7 +527,7 @@ function buildCloudMaterial(bundledCloudsGlsl) {
       out vec4 outColor;
       ${bundledCloudsGlsl}
       void main() {
-        outColor = evalCloudCeiling(
+        vec4 c = evalCloudCeiling(
           uCamPos,
           vWorldPos,
           uSunDir,
@@ -445,6 +538,41 @@ function buildCloudMaterial(bundledCloudsGlsl) {
           gl_FragCoord.xy,
           uFrame
         );
+        // Premultiply alpha in half-res RT so bilinear upsample never produces dark fringes
+        outColor = vec4(c.rgb * c.a, c.a);
+      }
+    `,
+  });
+}
+
+function buildCloudUpsampleMaterial(cloudTexture) {
+  cloudUpsampleUniforms = {
+    uCloudTex: { value: cloudTexture },
+    uResolution: { value: new THREE.Vector2(1920, 1080) },
+  };
+  return new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    transparent: true,
+    depthTest: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneMinusSrcAlphaFactor,
+    uniforms: cloudUpsampleUniforms,
+    vertexShader: `
+      void main() {
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uCloudTex;
+      uniform vec2 uResolution;
+      out vec4 outColor;
+      void main() {
+        vec2 uv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
+        outColor = texture(uCloudTex, uv);
       }
     `,
   });
@@ -679,6 +807,9 @@ function mountTerrain(colorTex, normalTex, masksTex, shadowTex) {
   }
   if (cloudPlane) {
     cloudPlane.position.y = cloudCeilingY;
+  }
+  if (cloudVolPlane) {
+    cloudVolPlane.position.y = cloudCeilingY;
   }
   renderHeightDebugCanvas();
 }
@@ -2053,8 +2184,10 @@ window.addEventListener("blur", () => {
 });
 
 window.addEventListener("resize", () => {
+  if (isCaptureMode) return;
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
+  renderer.setPixelRatio(getEffectiveDpr());
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
@@ -2184,6 +2317,7 @@ function stepAndRender(dt, inputOverride = null) {
 
   if (skyDome) skyDome.position.copy(camera.position);
   if (cloudPlane) cloudPlane.position.set(camera.position.x, cloudCeilingY, camera.position.z);
+  if (cloudVolPlane) cloudVolPlane.position.set(camera.position.x, cloudCeilingY, camera.position.z);
   updateCheckpointRingVisuals(dt);
   updateParticleBursts(dt);
 
@@ -2222,13 +2356,24 @@ function stepAndRender(dt, inputOverride = null) {
     renderMapDebugCanvas();
   }
 
+  if (cloudRT && cloudScene) {
+    ensureCloudRTSize();
+    renderer.setRenderTarget(cloudRT);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clearColor();
+    renderer.render(cloudScene, camera);
+    renderer.setRenderTarget(null);
+    renderer.setClearColor(0x000000, 1);
+  }
   renderer.render(scene, camera);
 }
 
 function animate(now) {
   requestAnimationFrame(animate);
-  const dt = Math.min((now - lastTs) / 1000, 0.05);
+  const rawDtMs = now - lastTs;
+  const dt = Math.min(rawDtMs / 1000, 0.05);
   lastTs = now;
+  updateAdaptiveResolution(rawDtMs);
   stepAndRender(dt);
 }
 
@@ -2360,14 +2505,31 @@ async function init() {
     skyDome.renderOrder = -2;
     scene.add(skyDome);
 
-    // 2. Cloud ceiling canopy
+    // 2. Half-resolution volumetric cloud ceiling canopy + full-res depth-tested upsample
     const cloudGeom = new THREE.PlaneGeometry(CONFIG.WORLD_SIZE * 6, CONFIG.WORLD_SIZE * 6, 1, 1);
     cloudGeom.rotateX(Math.PI / 2);
-    cloudPlane = new THREE.Mesh(cloudGeom, buildCloudMaterial(cloudsShaderSrc));
+
+    cloudRT = new THREE.WebGLRenderTarget(1, 1, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    });
+    cloudScene = new THREE.Scene();
+    cloudVolPlane = new THREE.Mesh(cloudGeom, buildCloudMaterial(cloudsShaderSrc));
+    cloudVolPlane.position.y = cloudCeilingY;
+    cloudVolPlane.frustumCulled = false;
+    cloudScene.add(cloudVolPlane);
+
+    cloudPlane = new THREE.Mesh(cloudGeom, buildCloudUpsampleMaterial(cloudRT.texture));
     cloudPlane.position.y = cloudCeilingY;
     cloudPlane.renderOrder = 2;
     cloudPlane.frustumCulled = false;
     scene.add(cloudPlane);
+    ensureCloudRTSize();
 
     // 3. Flying Cat & Holographic Checkpoint Rings
     aircraft = createFlyingCatMesh(catShaderSrc);
@@ -2401,6 +2563,8 @@ async function init() {
         pos: { x: craftPos.x, y: craftPos.y, z: craftPos.z },
         finishCenter: { x: finishCenter.x, y: finishCenter.y, z: finishCenter.z },
         terrainBelow: sampleHeightWorld(craftPos.x, craftPos.z),
+        adaptiveScale: Number(adaptiveScale.toFixed(3)),
+        effectiveDpr: Number(getEffectiveDpr().toFixed(3)),
       }),
       startFlight,
       resetRun,

@@ -37,59 +37,103 @@ vec3 evalTerrain(
 
     // Smooth view-distance fades so close terrain is crisp without distant shimmer/aliasing
     float nearFade = 1.0 - smoothstep(105.0, 440.0, dist);
-    float midFade = 1.0 - smoothstep(280.0, 1250.0, dist);
+    float midFade = 1.0 - smoothstep(280.0, 1150.0, dist);
     float pxFoot = max(dist * 0.0022, 0.012);
 
     // ------------------------------------------------------------------------
-    // 1. Triplanar procedural rock strata & fractures on steep slopes (kills vertical UV stretching)
+    // 1. Distance-tiered procedural rock & ground detail:
+    //    - Near (< 440u): full 3-axis triplanar rock + finest noise octaves
+    //    - Far (>= 440u): single dominant projection + fewer octaves (zero fine octaves)
     // ------------------------------------------------------------------------
     float steepMask = smoothstep(0.14, 0.40, slope + wear * 0.20);
     float sheerCliff = smoothstep(0.32, 0.62, slope);
-    vec3 triW = pow(abs(baseN), vec3(4.0));
-    triW /= max(triW.x + triW.y + triW.z, 1e-4);
 
-    // Geological horizontal bedding planes & tilted alpine strata cutting across vertical cliffs
-    float strataWarp = fbm(worldPos.xz * 0.014, 3) * 18.0 + fbm(worldPos.xz * 0.048, 2) * 4.5;
-    float strataMacro = 0.5 + 0.5 * sin((worldPos.y + strataWarp) * 0.36);
-    float strataFine = 0.5 + 0.5 * sin((worldPos.y + strataWarp * 0.65) * 1.45);
-    float strataLedge = smoothstep(0.22, 0.78, strataMacro) * 0.65 + strataFine * 0.35;
+    vec3 cliffGrad = vec3(0.0);
+    vec3 groundGrad = vec3(0.0);
 
-    // Screen-filtered triplanar rock grain & horizontal fracture bands (zero UV stretch on sheer cliffs)
-    float rockYZ = fbmLod(worldPos.yz * vec2(0.14, 0.048), 3, pxFoot * 0.12);
-    float rockXY = fbmLod(worldPos.xy * vec2(0.048, 0.14), 3, pxFoot * 0.12);
-    float rockXZ = fbmLod(worldPos.xz * 0.075, 3, pxFoot * 0.09);
-    float triRock = rockYZ * triW.x + rockXZ * triW.y + rockXY * triW.z;
+    // A. Cliff rock strata & triplanar fractures (only evaluated on slopes that actually use it)
+    if (steepMask > 0.01) {
+        float triRock;
+        float strataWarp;
 
-    // 3D analytic-derivative fracture micro-normals (anisotropic horizontally to break vertical seams)
-    vec4 gCliffMacro = gradientNoiseD(worldPos * vec3(0.11, 0.34, 0.11));
-    vec4 gCliffFine = gradientNoiseD(worldPos * vec3(0.46, 0.84, 0.46) + vec3(4.1, 9.3, 2.7));
+        if (dist < 440.0) {
+            // Near range: full 3-axis triplanar rock detail + 2-octave geological strata warp
+            vec3 absN = abs(baseN);
+            vec3 triW = absN * absN * absN * absN;
+            triW /= max(triW.x + triW.y + triW.z, 1e-4);
 
-    // Fine ground/scree/grass micro-detail (eliminates blurry canyon floor & blocky close-up texels)
-    vec4 gGroundMid = gradientNoiseD(worldPos * 0.38 + vec3(1.7, 0.0, 3.3));
-    vec4 gGroundFine = gradientNoiseD(worldPos * 1.35 + vec3(8.4, 2.1, 6.2));
-    float groundMicro = 0.62 * gGroundMid.x + 0.38 * gGroundFine.x;
+            strataWarp = fbm(worldPos.xz * 0.014, 2) * 18.0 + gradientNoise(worldPos.xz * 0.048) * 4.5;
+            float rockYZ = fbmLod(worldPos.yz * vec2(0.14, 0.048), 3, pxFoot * 0.12);
+            float rockXY = fbmLod(worldPos.xy * vec2(0.048, 0.14), 3, pxFoot * 0.12);
+            float rockXZ = fbmLod(worldPos.xz * 0.075, 2, pxFoot * 0.09);
+            float fullTri = rockYZ * triW.x + rockXZ * triW.y + rockXY * triW.z;
 
-    // On sheer cliffs, replace vertical-stretched satellite colour streaks with triplanar mineral strata
-    // tinted by the local rock hue (warm granite/slate) so cliff faces look truly rocky at any angle
-    float lumBase = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
-    vec3 rockMineral = mix(vec3(0.16, 0.15, 0.15), vec3(0.38, 0.32, 0.27), clamp(lumBase * 2.1, 0.0, 1.0));
-    rockMineral = mix(rockMineral, albedo, 0.58);
-    float cliffContrast = mix(0.58, 1.32, clamp(0.46 + 0.54 * triRock, 0.0, 1.0)) * mix(0.72, 1.24, strataLedge);
-    vec3 cliffAlbedo = rockMineral * cliffContrast;
-    albedo = mix(albedo, cliffAlbedo, steepMask * (0.48 + 0.42 * sheerCliff) * (0.55 + 0.45 * midFade));
+            // Smooth blend to single-projection across 340..440 so LOD transition is invisible
+            float singleDom = (absN.x > absN.z) ? rockYZ : rockXY;
+            triRock = mix(singleDom, fullTri, nearFade);
 
-    // Deposit (talus/scree fans) & close ground: sharp granular pebble/tussock variation
-    float screeBoost = 0.65 + 0.75 * deposit;
-    float groundAlbedoMod = 1.0 + groundMicro * 0.36 * screeBoost * nearFade + gGroundMid.x * 0.14 * midFade;
-    albedo *= mix(groundAlbedoMod, 1.0, steepMask * 0.58);
+            // Fast 2D analytic derivatives along the dominant cliff plane (2x faster than 3D noise, crisp strata relief)
+            bool xDom = absN.x > absN.z;
+            vec2 cliffUV = xDom ? worldPos.yz : worldPos.xy;
+            vec3 gCliffMacro = gradientNoiseD(cliffUV * vec2(0.11, 0.34));
+            cliffGrad = (xDom ? vec3(0.0, gCliffMacro.y, gCliffMacro.z) : vec3(gCliffMacro.y, gCliffMacro.z, 0.0)) * (0.21 * midFade);
+            if (nearFade > 0.01) {
+                vec3 gCliffFine = gradientNoiseD(cliffUV * vec2(0.46, 0.84) + vec2(4.1, 9.3));
+                cliffGrad += (xDom ? vec3(0.0, gCliffFine.y, gCliffFine.z) : vec3(gCliffFine.y, gCliffFine.z, 0.0)) * (0.16 * nearFade);
+            }
+        } else {
+            // Far terrain: single dominant projection + fewer octaves, zero fine 3D octaves
+            vec2 domCoord = (abs(baseN.x) > abs(baseN.z))
+                ? worldPos.yz * vec2(0.14, 0.048)
+                : worldPos.xy * vec2(0.048, 0.14);
+            strataWarp = gradientNoise(worldPos.xz * 0.014) * 18.0;
+            if (dist < 1150.0) {
+                triRock = fbmLod(domCoord, 2, pxFoot * 0.12);
+                vec3 gDom = gradientNoiseD(domCoord * 2.2);
+                cliffGrad = ((abs(baseN.x) > abs(baseN.z))
+                    ? vec3(0.0, gDom.y, gDom.z)
+                    : vec3(gDom.y, gDom.z, 0.0)) * (0.18 * midFade);
+            } else {
+                triRock = gradientNoise(domCoord) * 0.7;
+            }
+        }
+
+        float strataMacro = 0.5 + 0.5 * sin((worldPos.y + strataWarp) * 0.36);
+        float strataFine = (dist < 440.0)
+            ? (0.5 + 0.5 * sin((worldPos.y + strataWarp * 0.65) * 1.45))
+            : 0.5;
+        float strataLedge = smoothstep(0.22, 0.78, strataMacro) * 0.65 + strataFine * 0.35;
+
+        float lumBase = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+        vec3 rockMineral = mix(vec3(0.16, 0.15, 0.15), vec3(0.38, 0.32, 0.27), clamp(lumBase * 2.1, 0.0, 1.0));
+        rockMineral = mix(rockMineral, albedo, 0.58);
+        float cliffContrast = mix(0.58, 1.32, clamp(0.46 + 0.54 * triRock, 0.0, 1.0)) * mix(0.72, 1.24, strataLedge);
+        vec3 cliffAlbedo = rockMineral * cliffContrast;
+        albedo = mix(albedo, cliffAlbedo, steepMask * (0.48 + 0.42 * sheerCliff) * (0.55 + 0.45 * midFade));
+    }
+
+    // B. Ground/scree/grass micro-detail (2D analytic noise in mid/near, finest octave near-only, skipped far)
+    if (dist < 1150.0 && steepMask < 0.99) {
+        float screeBoost = 0.65 + 0.75 * deposit;
+        vec3 gGroundMid = gradientNoiseD(worldPos.xz * 0.38 + vec2(1.7, 3.3));
+        float groundMicro = gGroundMid.x;
+        groundGrad = vec3(gGroundMid.y, 0.0, gGroundMid.z) * (0.19 * midFade);
+
+        if (nearFade > 0.01) {
+            vec3 gGroundFine = gradientNoiseD(worldPos.xz * 1.35 + vec2(8.4, 6.2));
+            groundMicro = 0.62 * gGroundMid.x + 0.38 * gGroundFine.x;
+            groundGrad += vec3(gGroundFine.y, 0.0, gGroundFine.z) * (0.22 * nearFade * screeBoost);
+        }
+
+        float groundAlbedoMod = 1.0 + groundMicro * 0.36 * screeBoost * nearFade + gGroundMid.x * 0.14 * midFade;
+        albedo *= mix(groundAlbedoMod, 1.0, steepMask * 0.58);
+    }
 
     // Hydraulic flow channels: slightly darker carved wet gravel / drainage tracks
     float flowDarken = smoothstep(0.28, 0.84, flow) * (1.0 - steepMask * 0.4);
     albedo *= mix(1.0, 0.72, flowDarken);
 
     // Perturb world normal in tangent plane for realistic alpine rock relief (kept physical so grazing cliffs don't blotch)
-    vec3 cliffGrad = gCliffMacro.yzw * (0.21 * midFade) + gCliffFine.yzw * (0.16 * nearFade);
-    vec3 groundGrad = gGroundMid.yzw * (0.19 * midFade) + gGroundFine.yzw * (0.22 * nearFade * screeBoost);
     vec3 totalGrad = mix(groundGrad, cliffGrad, steepMask);
     // Project perturbation onto tangent plane of baseN so silhouettes stay solid
     totalGrad -= baseN * dot(totalGrad, baseN);
