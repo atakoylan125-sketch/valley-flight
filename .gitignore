@@ -3,6 +3,7 @@ vendor/terrabanana/
 shader-art-coding/
 terrain/test/
 terrain/height_16bit.png
+terrain/originals/
 terrain/masks/
 terrain/source/
 *.zip

@@ -1,0 +1,585 @@
+// Valley Flight — Web Worker for client-side TerraBanana .zip extraction & valley discovery.
+// Everything stays strictly inside the browser; nothing is ever uploaded.
+
+import { unzipSync, strFromU8 } from "../vendor/fflate/fflate.esm.js";
+
+function postProgress(value, label) {
+  self.postMessage({ type: "progress", value, label });
+}
+
+function cleanPath(name) {
+  return name.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function isIgnoredZipEntry(name) {
+  const p = cleanPath(name);
+  if (!p || p.endsWith("/")) return true;
+  if (p.startsWith("__MACOSX/") || p.includes("/__MACOSX/")) return true;
+  const base = p.split("/").pop();
+  return base.startsWith("._");
+}
+
+function depthOf(p) {
+  return p.split("/").length - 1;
+}
+
+function classifyEntries(allNames) {
+  let terrainJson = null;
+  let heightR16 = null;
+  let colorCandidates = [];
+  let normalCandidates = [];
+
+  for (const raw of allNames) {
+    if (isIgnoredZipEntry(raw)) continue;
+    const p = cleanPath(raw);
+    const lower = p.toLowerCase();
+    const base = lower.split("/").pop();
+    const inSub = lower.includes("source/") || lower.includes("masks/");
+
+    if (base === "terrain.json") {
+      if (!terrainJson || depthOf(p) < depthOf(terrainJson)) terrainJson = raw;
+      continue;
+    }
+    if (base.endsWith(".r16")) {
+      if (!heightR16 || depthOf(p) < depthOf(heightR16)) heightR16 = raw;
+      continue;
+    }
+
+    const isImg = /\.(jpg|jpeg|png|webp)$/.test(base);
+    if (!isImg) continue;
+
+    if (!inSub && /(colou?r|satellite|albedo|diffuse)/.test(base)) {
+      colorCandidates.push({ raw, score: (depthOf(p) === 0 ? 10 : 5) + (base.includes("satellite") ? 3 : 0) });
+    } else if (!inSub && /normal/.test(base)) {
+      normalCandidates.push({ raw, score: depthOf(p) === 0 ? 10 : 5 });
+    } else if (inSub && /normal/.test(base) && !lower.includes("masks/")) {
+      normalCandidates.push({ raw, score: 1 });
+    }
+  }
+
+  colorCandidates.sort((a, b) => b.score - a.score);
+  normalCandidates.sort((a, b) => b.score - a.score);
+
+  return {
+    terrainJson,
+    heightR16,
+    colorMap: colorCandidates[0]?.raw || null,
+    normalMap: normalCandidates[0]?.raw || null,
+  };
+}
+
+function mimeForFilename(name) {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".webp")) return "image/webp";
+  return "image/jpeg";
+}
+
+function decodeHeightU16(bytes, byteOrder) {
+  const count = bytes.byteLength / 2;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const little = byteOrder !== "big";
+  const out = new Uint16Array(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getUint16(i * 2, little);
+  }
+  return out;
+}
+
+function downsampleHeightU16(src, srcSize, dstSize) {
+  const dst = new Uint16Array(dstSize * dstSize);
+  const scale = (srcSize - 1) / (dstSize - 1);
+  for (let y = 0; y < dstSize; y++) {
+    const sy = y * scale;
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(y0 + 1, srcSize - 1);
+    const ty = sy - y0;
+    const row0 = y0 * srcSize;
+    const row1 = y1 * srcSize;
+    for (let x = 0; x < dstSize; x++) {
+      const sx = x * scale;
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(x0 + 1, srcSize - 1);
+      const tx = sx - x0;
+      const h0 = src[row0 + x0] + (src[row0 + x1] - src[row0 + x0]) * tx;
+      const h1 = src[row1 + x0] + (src[row1 + x1] - src[row1 + x0]) * tx;
+      dst[y * dstSize + x] = Math.round(h0 + (h1 - h0) * ty);
+    }
+  }
+  return dst;
+}
+
+// Binary min-heap for fast Dijkstra valley routing
+class MinHeap {
+  constructor() {
+    this.keys = [];
+    this.vals = [];
+  }
+  push(key, val) {
+    let i = this.keys.length;
+    this.keys.push(key);
+    this.vals.push(val);
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (this.keys[p] <= this.keys[i]) break;
+      const tk = this.keys[p]; this.keys[p] = this.keys[i]; this.keys[i] = tk;
+      const tv = this.vals[p]; this.vals[p] = this.vals[i]; this.vals[i] = tv;
+      i = p;
+    }
+  }
+  pop() {
+    if (this.keys.length === 0) return -1;
+    const top = this.vals[0];
+    const lk = this.keys.pop();
+    const lv = this.vals.pop();
+    if (this.keys.length > 0) {
+      this.keys[0] = lk;
+      this.vals[0] = lv;
+      let i = 0;
+      const n = this.keys.length;
+      while (true) {
+        let l = (i << 1) + 1;
+        let r = l + 1;
+        let s = i;
+        if (l < n && this.keys[l] < this.keys[s]) s = l;
+        if (r < n && this.keys[r] < this.keys[s]) s = r;
+        if (s === i) break;
+        const tk = this.keys[s]; this.keys[s] = this.keys[i]; this.keys[i] = tk;
+        const tv = this.vals[s]; this.vals[s] = this.vals[i]; this.vals[i] = tv;
+        i = s;
+      }
+    }
+    return top;
+  }
+  get size() {
+    return this.keys.length;
+  }
+}
+
+/**
+ * Discovers the longest dramatic low valley crossing the terrain heightfield.
+ * Rewards low passes flanked by high mountain ridges and avoids flat open ocean.
+ */
+function findBestValleyRoute(heightU16, gridSize, heightScale) {
+  let maxU16 = 1;
+  for (let i = 0; i < heightU16.length; i++) {
+    if (heightU16[i] > maxU16) maxU16 = heightU16[i];
+  }
+
+  const G = 128;
+  const hGrid = new Float32Array(G * G);
+  for (let gy = 0; gy < G; gy++) {
+    const py = Math.round((gy / (G - 1)) * (gridSize - 1));
+    const row = py * gridSize;
+    for (let gx = 0; gx < G; gx++) {
+      const px = Math.round((gx / (G - 1)) * (gridSize - 1));
+      hGrid[gy * G + gx] = heightU16[row + px] / maxU16;
+    }
+  }
+
+  // Compute TRUE two-sided canyon flanking relief: positive only when taller ridges rise on BOTH sides
+  // (distinguishes genuine mountain valleys from flat coastal beaches alongside water).
+  const flankRelief = new Float32Array(G * G);
+  const nearWater = new Uint8Array(G * G);
+  for (let gy = 0; gy < G; gy++) {
+    for (let gx = 0; gx < G; gx++) {
+      const idx = gy * G + gx;
+      const h = hGrid[idx];
+      let maxN = h, maxS = h, maxW = h, maxE = h;
+      let maxNW = h, maxSE = h, maxNE = h, maxSW = h;
+      let hasWaterClose = h < 0.028;
+
+      for (const r of [6, 11, 16, 22]) {
+        if (gy - r >= 0) { const v = hGrid[(gy - r) * G + gx]; if (v > maxN) maxN = v; if (r <= 6 && v < 0.028) hasWaterClose = true; }
+        if (gy + r < G)  { const v = hGrid[(gy + r) * G + gx]; if (v > maxS) maxS = v; if (r <= 6 && v < 0.028) hasWaterClose = true; }
+        if (gx - r >= 0) { const v = hGrid[gy * G + (gx - r)]; if (v > maxW) maxW = v; if (r <= 6 && v < 0.028) hasWaterClose = true; }
+        if (gx + r < G)  { const v = hGrid[gy * G + (gx + r)]; if (v > maxE) maxE = v; if (r <= 6 && v < 0.028) hasWaterClose = true; }
+        const rd = Math.round(r * 0.72);
+        if (gy - rd >= 0 && gx - rd >= 0) { const v = hGrid[(gy - rd) * G + (gx - rd)]; if (v > maxNW) maxNW = v; }
+        if (gy + rd < G  && gx + rd < G)  { const v = hGrid[(gy + rd) * G + (gx + rd)]; if (v > maxSE) maxSE = v; }
+        if (gy - rd >= 0 && gx + rd < G)  { const v = hGrid[(gy - rd) * G + (gx + rd)]; if (v > maxNE) maxNE = v; }
+        if (gy + rd < G  && gx - rd >= 0) { const v = hGrid[(gy + rd) * G + (gx - rd)]; if (v > maxSW) maxSW = v; }
+      }
+
+      nearWater[idx] = hasWaterClose ? 1 : 0;
+      const nsCanyon = Math.min(maxN - h, maxS - h);
+      const ewCanyon = Math.min(maxW - h, maxE - h);
+      const d1Canyon = Math.min(maxNW - h, maxSE - h);
+      const d2Canyon = Math.min(maxNE - h, maxSW - h);
+      flankRelief[idx] = Math.max(0, nsCanyon, ewCanyon, d1Canyon, d2Canyon);
+    }
+  }
+
+  // Per-cell traversal cost for valley-hugging Dijkstra
+  const cellCost = new Float32Array(G * G);
+  for (let gy = 0; gy < G; gy++) {
+    for (let gx = 0; gx < G; gx++) {
+      const idx = gy * G + gx;
+      const h = hGrid[idx];
+      const flank = flankRelief[idx];
+      // Discourage skimming flat ocean/coastline beaches or hugging extreme map perimeter
+      const waterPenalty = h < 0.028 ? 5.0 : (nearWater[idx] ? 1.85 : 0.0);
+      const borderDist = Math.min(gx, gy, G - 1 - gx, G - 1 - gy);
+      const borderPenalty = borderDist < 7 ? 1.2 : 0.0;
+      const elevPenalty = Math.pow(h, 2.3) * 8.0 + (h > 0.72 ? (h - 0.72) * 28.0 : 0.0);
+      const canyonReward = Math.min(flank * 2.4, 0.78);
+      cellCost[idx] = Math.max(0.14, 1.05 + elevPenalty + waterPenalty + borderPenalty - canyonReward);
+    }
+  }
+
+  const dirs = [
+    [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
+    [1, 1, 1.4142], [-1, 1, 1.4142], [1, -1, 1.4142], [-1, -1, 1.4142],
+  ];
+
+  // Helper to run multi-source Dijkstra from a band of start cells to a set of goal cells
+  function solveCorridor(startCells, goalMask) {
+    const dist = new Float32Array(G * G);
+    const parent = new Int32Array(G * G);
+    dist.fill(Infinity);
+    parent.fill(-1);
+    const heap = new MinHeap();
+
+    for (const s of startCells) {
+      // Slight startup preference for non-water low mouths with nearby ridges
+      const initCost = hGrid[s] * 1.5 + (hGrid[s] < 0.025 ? 4.0 : 0.0) - flankRelief[s] * 0.4;
+      dist[s] = initCost;
+      heap.push(initCost, s);
+    }
+
+    let bestGoal = -1;
+    let bestGoalDist = Infinity;
+
+    while (heap.size > 0) {
+      const u = heap.pop();
+      const du = dist[u];
+      if (du >= bestGoalDist) break;
+      if (goalMask[u]) {
+        bestGoal = u;
+        bestGoalDist = du;
+        break;
+      }
+      const ux = u % G;
+      const uy = (u - ux) / G;
+      for (let d = 0; d < 8; d++) {
+        const vx = ux + dirs[d][0];
+        const vy = uy + dirs[d][1];
+        if (vx < 3 || vx >= G - 3 || vy < 3 || vy >= G - 3) continue;
+        const v = vy * G + vx;
+        const nd = du + dirs[d][2] * cellCost[v];
+        if (nd < dist[v]) {
+          dist[v] = nd;
+          parent[v] = u;
+          heap.push(nd, v);
+        }
+      }
+    }
+
+    if (bestGoal < 0) return null;
+
+    const rawPath = [];
+    let cur = bestGoal;
+    while (cur >= 0) {
+      rawPath.push(cur);
+      cur = parent[cur];
+    }
+    rawPath.reverse();
+
+    // Evaluate route metrics
+    let maxElev = 0;
+    let sumElev = 0;
+    let sumFlank = 0;
+    let pathLen = 0;
+    for (let i = 0; i < rawPath.length; i++) {
+      const idx = rawPath[i];
+      const h = hGrid[idx];
+      if (h > maxElev) maxElev = h;
+      sumElev += h;
+      sumFlank += flankRelief[idx];
+      if (i > 0) {
+        const ax = rawPath[i - 1] % G, ay = (rawPath[i - 1] - ax) / G;
+        const bx = idx % G, by = (idx - bx) / G;
+        pathLen += Math.hypot(bx - ax, by - ay) / (G - 1);
+      }
+    }
+    const avgElev = sumElev / rawPath.length;
+    const avgFlank = sumFlank / rawPath.length;
+
+    // Score prefers: low peak elevation, strong surrounding mountain walls, and long cross-map length
+    const score =
+      pathLen * 1.4 +
+      avgFlank * 3.2 -
+      maxElev * 2.4 -
+      avgElev * 1.4;
+
+    return { rawPath, maxElev, avgElev, avgFlank, pathLen, score };
+  }
+
+  const margin = 9; // ~7% from map edge
+  const west = [], east = [], north = [], south = [];
+  const westMask = new Uint8Array(G * G);
+  const eastMask = new Uint8Array(G * G);
+  const northMask = new Uint8Array(G * G);
+  const southMask = new Uint8Array(G * G);
+
+  for (let i = margin; i <= G - 1 - margin; i++) {
+    const wi = i * G + margin;
+    const ei = i * G + (G - 1 - margin);
+    const ni = margin * G + i;
+    const si = (G - 1 - margin) * G + i;
+    // Prefer land mouths (avoid starting/ending over flat sea if possible)
+    if (hGrid[wi] >= 0.022 && hGrid[wi] <= 0.55) { west.push(wi); westMask[wi] = 1; }
+    if (hGrid[ei] >= 0.022 && hGrid[ei] <= 0.55) { east.push(ei); eastMask[ei] = 1; }
+    if (hGrid[ni] >= 0.022 && hGrid[ni] <= 0.55) { north.push(ni); northMask[ni] = 1; }
+    if (hGrid[si] >= 0.022 && hGrid[si] <= 0.55) { south.push(si); southMask[si] = 1; }
+  }
+
+  // Fallback if an entire border is below 0.022 or above 0.55
+  const fillFallback = (arr, mask, fn) => {
+    if (arr.length > 0) return;
+    for (let i = margin; i <= G - 1 - margin; i++) {
+      const idx = fn(i);
+      arr.push(idx);
+      mask[idx] = 1;
+    }
+  };
+  fillFallback(west, westMask, (i) => i * G + margin);
+  fillFallback(east, eastMask, (i) => i * G + (G - 1 - margin));
+  fillFallback(north, northMask, (i) => margin * G + i);
+  fillFallback(south, southMask, (i) => (G - 1 - margin) * G + i);
+
+  // Test the two primary cross-map axes (West->East and South->North)
+  const candidates = [
+    solveCorridor(west, eastMask),
+    solveCorridor(south, northMask),
+  ].filter(Boolean);
+
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+
+  // Smooth & subsample waypoints for clean display on the "Valley found" map
+  const pts = best.rawPath.map((idx) => {
+    const gx = idx % G;
+    const gy = (idx - gx) / G;
+    return { u: gx / (G - 1), v: gy / (G - 1) };
+  });
+
+  // Gentle moving-average smoothing (keeps endpoints exact)
+  const smoothPts = pts.map((p, i) => {
+    if (i === 0 || i === pts.length - 1) return p;
+    let su = 0, sv = 0, cnt = 0;
+    for (let k = Math.max(0, i - 3); k <= Math.min(pts.length - 1, i + 3); k++) {
+      su += pts[k].u;
+      sv += pts[k].v;
+      cnt++;
+    }
+    return { u: su / cnt, v: sv / cnt };
+  });
+
+  // Subsample to ~28 points for UI overlay rendering
+  const waypoints = [];
+  const stride = Math.max(1, Math.floor(smoothPts.length / 28));
+  for (let i = 0; i < smoothPts.length; i += stride) {
+    waypoints.push(smoothPts[i]);
+  }
+  if (waypoints[waypoints.length - 1] !== smoothPts[smoothPts.length - 1]) {
+    waypoints.push(smoothPts[smoothPts.length - 1]);
+  }
+
+  const startPt = smoothPts[0];
+  const lookIdx = Math.min(smoothPts.length - 1, Math.max(4, Math.floor(smoothPts.length * 0.14)));
+  const startLook = smoothPts[lookIdx];
+  const dxStart = startLook.u - startPt.u;
+  const dzStart = startLook.v - startPt.v;
+  // Game heading convention: fx = -sin(yaw), fz = -cos(yaw) -> yaw = atan2(-dx, -dz)
+  const headingRad = Math.atan2(-dxStart, -dzStart);
+
+  const finishPt = smoothPts[smoothPts.length - 1];
+  const prevIdx = Math.max(0, smoothPts.length - 1 - Math.max(4, Math.floor(smoothPts.length * 0.1)));
+  const finishPrev = smoothPts[prevIdx];
+  const dxFin = finishPt.u - finishPrev.u;
+  const dzFin = finishPt.v - finishPrev.v;
+  // Orient finish ring face normal along incoming approach direction
+  const finishYawRad = Math.atan2(-dxFin, -dzFin);
+
+  // Pick a safe initial altitude above the early valley floor rise
+  const maxTerrainH = (maxU16 / 65535) * heightScale;
+  let earlyMaxH = 0;
+  for (let i = 0; i <= Math.min(smoothPts.length - 1, Math.floor(smoothPts.length * 0.25)); i++) {
+    const px = Math.round(smoothPts[i].u * (gridSize - 1));
+    const py = Math.round(smoothPts[i].v * (gridSize - 1));
+    const hy = (heightU16[py * gridSize + px] / 65535) * heightScale;
+    if (hy > earlyMaxH) earlyMaxH = hy;
+  }
+  const startGroundH = (heightU16[Math.round(startPt.v * (gridSize - 1)) * gridSize + Math.round(startPt.u * (gridSize - 1))] / 65535) * heightScale;
+  const altitudeOffset = Math.max(52, Math.min(130, (earlyMaxH - startGroundH) + 34));
+
+  // Ensure cloud ceiling sits cleanly above the discovered route
+  let cloudCeilingRatio = 0.85;
+  const minRequiredRatio = best.maxElev + 0.12;
+  if (minRequiredRatio > cloudCeilingRatio) {
+    cloudCeilingRatio = Math.min(0.96, Number(minRequiredRatio.toFixed(2)));
+  }
+
+  return {
+    startPos: {
+      u: Number(startPt.u.toFixed(4)),
+      v: Number(startPt.v.toFixed(4)),
+      altitudeOffset: Math.round(altitudeOffset),
+      headingRad,
+    },
+    finishPos: {
+      u: Number(finishPt.u.toFixed(4)),
+      v: Number(finishPt.v.toFixed(4)),
+      altitudeOffset: 56,
+      radius: 48,
+      yawRad: finishYawRad,
+    },
+    waypoints,
+    maxElev: best.maxElev,
+    avgElev: best.avgElev,
+    pathLen: best.pathLen,
+    cloudCeilingRatio,
+    maxTerrainH,
+  };
+}
+
+self.onmessage = (e) => {
+  const msg = e.data;
+  if (msg.type !== "processZip") return;
+
+  try {
+    postProgress(0.12, "Inspecting TerraBanana bundle…");
+    const zipBytes = new Uint8Array(msg.buffer);
+
+    // Pass 1: list filenames quickly via fflate filter without inflating unused maps
+    const allNames = [];
+    unzipSync(zipBytes, {
+      filter(file) {
+        allNames.push(file.name);
+        return false;
+      },
+    });
+
+    const picked = classifyEntries(allNames);
+    if (!picked.terrainJson) {
+      self.postMessage({
+        type: "error",
+        message: "Missing terrain.json — this doesn't look like a TerraBanana map bundle.",
+      });
+      return;
+    }
+    if (!picked.heightR16) {
+      self.postMessage({
+        type: "error",
+        message: "Missing height.r16 — export a Map bundle (.zip) with height data from TerraBanana.",
+      });
+      return;
+    }
+    if (!picked.colorMap) {
+      self.postMessage({
+        type: "error",
+        message: "Missing colour map image (e.g. colour_satellite.jpg or color.png) in this bundle.",
+      });
+      return;
+    }
+
+    postProgress(0.32, "Extracting heightfield & textures…");
+    const wanted = new Set([picked.terrainJson, picked.heightR16, picked.colorMap]);
+    if (picked.normalMap) wanted.add(picked.normalMap);
+
+    const extracted = unzipSync(zipBytes, {
+      filter(file) {
+        return wanted.has(file.name);
+      },
+    });
+
+    // Validate terrain.json
+    let terrainJson;
+    try {
+      terrainJson = JSON.parse(strFromU8(extracted[picked.terrainJson]));
+    } catch {
+      self.postMessage({
+        type: "error",
+        message: "Could not parse terrain.json — the bundle appears corrupted.",
+      });
+      return;
+    }
+
+    // Validate height.r16 length === n * n * 2
+    const r16Bytes = extracted[picked.heightR16];
+    if (!r16Bytes || r16Bytes.byteLength < 512 || r16Bytes.byteLength % 2 !== 0) {
+      self.postMessage({
+        type: "error",
+        message: `Invalid height.r16 size (${r16Bytes ? r16Bytes.byteLength : 0} bytes) — expected n×n×2 raw 16-bit data.`,
+      });
+      return;
+    }
+    const sampleCount = r16Bytes.byteLength / 2;
+    const origGridSize = Math.round(Math.sqrt(sampleCount));
+    if (origGridSize * origGridSize !== sampleCount || origGridSize < 16) {
+      self.postMessage({
+        type: "error",
+        message: `height.r16 (${r16Bytes.byteLength.toLocaleString()} bytes) is not a square 16-bit height grid.`,
+      });
+      return;
+    }
+
+    postProgress(0.55, `Reading ${origGridSize}×${origGridSize} elevation grid…`);
+    const byteOrder = terrainJson?.height?.rawByteOrder === "big-endian" ? "big" : "little";
+    let heightU16 = decodeHeightU16(r16Bytes, byteOrder);
+    let gridSize = origGridSize;
+
+    // Downsample grids larger than 2048 to 2048 for fast collision
+    if (gridSize > 2048) {
+      postProgress(0.68, `Downsampling ${origGridSize}×${origGridSize} grid to 2048×2048…`);
+      heightU16 = downsampleHeightU16(heightU16, origGridSize, 2048);
+      gridSize = 2048;
+    }
+
+    const worldSize = msg.worldSize || 2400;
+    const worldM = Number(terrainJson.worldSizeMetres) || 34000;
+    const reliefM = Number(terrainJson.heightRangeMetres) || 7125;
+    const heightScale = worldSize * (reliefM / worldM);
+
+    postProgress(0.82, "Finding the longest low valley…");
+    const route = findBestValleyRoute(heightU16, gridSize, heightScale);
+
+    // Copy into tightly-sized standalone Uint8Arrays so we never transfer the full 100 MB zip buffer
+    // or hit duplicate ArrayBuffer transfer errors on STORED (level 0) zip entries.
+    const colorBytes = extracted[picked.colorMap].slice();
+    const normalBytes = picked.normalMap ? extracted[picked.normalMap].slice() : null;
+
+    postProgress(1.0, "Valley found");
+
+    const transfers = [heightU16.buffer, colorBytes.buffer];
+    if (normalBytes) transfers.push(normalBytes.buffer);
+
+    self.postMessage(
+      {
+        type: "done",
+        name: terrainJson.name || msg.fileName || "Custom Terrain",
+        terrainJson,
+        gridSize,
+        origGridSize,
+        byteOrder,
+        worldM,
+        reliefM,
+        heightScale,
+        heightData: heightU16,
+        colorBytes,
+        colorMime: mimeForFilename(picked.colorMap),
+        normalBytes,
+        normalMime: picked.normalMap ? mimeForFilename(picked.normalMap) : null,
+        route,
+      },
+      transfers
+    );
+  } catch (err) {
+    self.postMessage({
+      type: "error",
+      message: "Could not unzip that file — please drop a valid TerraBanana Map bundle (.zip).",
+      detail: String(err?.message || err),
+    });
+  }
+};

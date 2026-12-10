@@ -4,57 +4,54 @@ import * as THREE from "./vendor/three/three.module.min.js";
 // TUNING CONSTANTS — adjust gameplay feel, world scale, and placement here
 // ============================================================================
 const CONFIG = {
-  // Terrain folder: "./terrain" for real TerraBanana export, "./terrain/test" for synthetic test terrain
+  // Default demo terrain folder (web-optimized 2048px textures + 2048px height.r16, < 10 MB total)
   TERRAIN_DIR: "./terrain",
-  COLOR_MAP_FILE: "colour_satellite.jpg", // TerraBanana colour map ("color.png" for test terrain)
-  HEIGHT_BYTE_ORDER: "little", // Confirmed in terrain.json & terrabanana src/export/bundle.js:45,62
+  COLOR_MAP_FILE: "colour_satellite.jpg",
+  NORMAL_MAP_FILE: "normal.jpg", // falls back to normal.png if absent
+  HEIGHT_BYTE_ORDER: "little",   // Confirmed in terrain.json & terrabanana src/export/bundle.js:45,62
 
-  // Real-world dimensions from terrain.json (worldSizeMetres = 34000, heightRangeMetres = 7125)
+  // Real-world dimensions from terrain.json (updated dynamically per loaded terrain)
   TERRAIN_WORLD_METRES: 34000,
   TERRAIN_HEIGHT_METRES: 7125,
 
-  // Game world scale (preserves exact 7125 / 34000 real relief ratio -> matches normal.png 1:1)
-  WORLD_SIZE: 2400,            // X and Z span in world units
-  HEIGHT_SCALE: 2400 * (7125 / 34000), // ~502.94 world units (uint16 = 65535)
-  MAX_MESH_SEGMENTS: 511,      // Cap render mesh at 512x512 vertices for 60 fps (collision uses full 2048x2048 .r16)
+  // Game world scale (preserves exact relief/world ratio -> matches normal map 1:1)
+  WORLD_SIZE: 2400,
+  HEIGHT_SCALE: 2400 * (7125 / 34000),
+  MAX_MESH_SEGMENTS: 511,        // Cap render mesh at 512x512 vertices (collision uses full <= 2048 grid)
 
-  // Flight model (smooth, slightly floaty alpine glider feel)
-  FLIGHT_SPEED: 70,            // Constant forward speed (world units / sec)
-  TURN_RATE: 1.05,             // Max yaw rate (rad / sec)
-  PITCH_RATE: 0.85,            // Max pitch rate (rad / sec)
-  INVERT_PITCH: false,         // false: W/Up pitches up; true: flight-sim inverted stick
-  MAX_PITCH: 0.78,             // Pitch clamp (~45 deg)
-  MAX_BANK: 0.85,              // Visual bank angle at full turn (~49 deg)
-  TURN_SMOOTHING: 4.8,         // Yaw responsiveness (lower = floatier)
-  PITCH_SMOOTHING: 5.2,        // Pitch responsiveness
-  BANK_SMOOTHING: 5.6,         // Roll/bank visual smoothing
+  // Flight model (smooth, slightly floaty alpine glide)
+  FLIGHT_SPEED: 70,
+  TURN_RATE: 1.05,
+  PITCH_RATE: 0.85,
+  INVERT_PITCH: false,           // false: W/Up pitches up; true: flight-sim inverted stick
+  MAX_PITCH: 0.78,
+  MAX_BANK: 0.85,
+  TURN_SMOOTHING: 4.8,
+  PITCH_SMOOTHING: 5.2,
+  BANK_SMOOTHING: 5.6,
 
   // Cloud ceiling & collision
-  CLOUD_CEILING_RATIO: 0.85,   // Cloud ceiling sits at 85% of max loaded terrain height
-  CLOUD_THICKNESS: 135,        // Volumetric cloud slab thickness above ceilingY
-  COLLISION_MARGIN: 3.0,       // Flyer crash clearance above terrain surface (sized to cat)
+  CLOUD_CEILING_RATIO: 0.85,
+  CLOUD_THICKNESS: 135,
+  COLLISION_MARGIN: 3.0,
 
   // Flying cat SDF scale & motion
-  CAT_SCALE: 1.55,             // World scale of the raymarched cat sculpture
-  TAIL_LAG_SMOOTHING: 2.8,     // Slower than bank so the tail trails smoothly behind turns
+  CAT_SCALE: 1.55,
+  TAIL_LAG_SMOOTHING: 2.8,
 
   // Chase camera
   CAMERA_DISTANCE: 17.5,
   CAMERA_HEIGHT: 5.2,
   CAMERA_LOOK_AHEAD: 42,
   CAMERA_SMOOTHING: 6.5,
-  CAMERA_TERRAIN_MARGIN: 8.5,  // Camera is always clamped above terrain + this margin
+  CAMERA_TERRAIN_MARGIN: 8.5,
 
   // Lighting & normal map (OpenGL +Y = north confirmed in terrabanana src/export/bundle.js:20-29,63)
   SUN_DIRECTION: { x: 0.42, y: 0.44, z: -0.79 },
   NORMAL_MAP_STRENGTH: 1.0,
   NORMAL_MAP_FLIP_Y: false,
 
-  // Start & finish positions in normalized map UV coordinates:
-  //   u: 0 = West (-X), 1 = East (+X)
-  //   v: 0 = North (-Z, top edge), 1 = South (+Z, bottom edge)
-  // Longest low valley crossing the map: West volcanic canyon mouth -> East glacial delta valley
-  // (threads between the northern alpine peaks and the central terracotta massif, max floor ~29% of peak height)
+  // Default demo route (West volcanic canyon mouth -> East glacial delta valley)
   START_POS: { u: 0.070, v: 0.340, altitudeOffset: 105, headingRad: -Math.PI / 2 },
   FINISH_POS: { u: 0.895, v: 0.275, altitudeOffset: 56, radius: 48, yawRad: Math.PI / 2 },
 };
@@ -63,12 +60,36 @@ const CONFIG = {
 // DOM ELEMENTS
 // ============================================================================
 const canvas = document.getElementById("viewport");
+const progressWrap = document.getElementById("progress-bar-wrap");
+const progressFill = document.getElementById("progress-bar-fill");
+const progressCaption = document.getElementById("progress-caption");
+const topChrome = document.getElementById("top-chrome");
 const hudTimer = document.getElementById("hud-timer");
+
+const titleScreen = document.getElementById("title-screen");
+const playDemoBtn = document.getElementById("play-demo-btn");
+const dropZone = document.getElementById("drop-zone");
+const zipFileInput = document.getElementById("zip-file-input");
+const dropError = document.getElementById("drop-error");
+const dragScrim = document.getElementById("drag-scrim");
+
+const valleyFoundScreen = document.getElementById("valley-found-screen");
+const valleyFoundName = document.getElementById("valley-found-name");
+const valleyFoundCanvas = document.getElementById("valley-found-canvas");
+const valleyFoundMeta = document.getElementById("valley-found-meta");
+const valleyCountdownFill = document.getElementById("valley-countdown-fill");
+
 const statusOverlay = document.getElementById("status-overlay");
+const statusKicker = document.getElementById("status-kicker");
 const statusTitle = document.getElementById("status-title");
-const statusSub = document.getElementById("status-sub");
-const loadingOverlay = document.getElementById("loading-overlay");
-const loadingText = document.getElementById("loading-text");
+const statusStats = document.getElementById("status-stats");
+const statusRetryBtn = document.getElementById("status-retry-btn");
+const statusCustomBtn = document.getElementById("status-custom-btn");
+
+const aboutBtn = document.getElementById("about-btn");
+const aboutModal = document.getElementById("about-modal");
+const aboutCloseBtn = document.getElementById("about-close-btn");
+const fullscreenBtn = document.getElementById("fullscreen-btn");
 
 const debugHeightPanel = document.getElementById("debug-height");
 const debugHeightCanvas = document.getElementById("debug-height-canvas");
@@ -78,17 +99,85 @@ const debugMapPanel = document.getElementById("debug-map");
 const debugMapCanvas = document.getElementById("debug-map-canvas");
 const debugMapMeta = document.getElementById("debug-map-meta");
 
+// Detect touch-only (no-keyboard) devices so they see a clear message instead of a broken game
+const isNoKeyboardDevice =
+  window.matchMedia("(pointer: coarse)").matches &&
+  !window.matchMedia("(pointer: fine)").matches;
+if (isNoKeyboardDevice) {
+  document.body.classList.add("no-keyboard");
+}
+
+// ============================================================================
+// PROGRESS LINE & LOCAL STORAGE (BEST TIMES)
+// ============================================================================
+function setProgress(fraction, captionText = "") {
+  const pct = clamp(fraction * 100, 0, 100);
+  progressFill.style.width = `${pct.toFixed(1)}%`;
+  progressWrap.classList.add("visible");
+  if (captionText) {
+    progressCaption.textContent = captionText;
+    progressCaption.classList.add("visible");
+  }
+}
+
+function hideProgress() {
+  progressFill.style.width = "100%";
+  setTimeout(() => {
+    progressWrap.classList.remove("visible");
+    progressCaption.classList.remove("visible");
+    setTimeout(() => {
+      if (!progressWrap.classList.contains("visible")) {
+        progressFill.style.width = "0%";
+      }
+    }, 260);
+  }, 160);
+}
+
+function showDropError(msg) {
+  dropError.textContent = msg;
+  dropError.classList.toggle("visible", Boolean(msg));
+}
+
+function readBestTime(terrainKey) {
+  try {
+    const raw = window.localStorage.getItem(`valley_flight_best::${terrainKey}`);
+    if (raw === null) return null;
+    const val = Number(raw);
+    return Number.isFinite(val) && val > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveBestTime(terrainKey, seconds) {
+  const prev = readBestTime(terrainKey);
+  if (prev === null || seconds < prev) {
+    try {
+      window.localStorage.setItem(`valley_flight_best::${terrainKey}`, seconds.toFixed(2));
+    } catch {
+      // Storage blocked (private browsing / quota) — ignore gracefully
+    }
+    return { best: seconds, isNewBest: true };
+  }
+  return { best: prev, isNewBest: false };
+}
+
 // ============================================================================
 // TERRAIN DATA & BILINEAR HEIGHTFIELD SAMPLER
 // ============================================================================
-let heightData = null; // Uint16Array (full resolution, never downsampled for collision)
+let heightData = null; // Uint16Array (full resolution <= 2048, used for collision)
 let gridSize = 0;
 let heightByteLength = 0;
 let minU16 = 0;
 let maxU16 = 65535;
 let maxTerrainHeight = CONFIG.HEIGHT_SCALE;
 let cloudCeilingY = CONFIG.HEIGHT_SCALE * CONFIG.CLOUD_CEILING_RATIO;
-let mapBackdropImage = null; // color.png Image for M debug view
+let mapBackdropImage = null;
+let currentTerrainName = "Demo Mountain";
+let currentTerrainKey = "demo::2048::34000x7125";
+let currentTerrainLabel = `${CONFIG.TERRAIN_DIR}/height.r16`;
+let activeRouteWaypoints = null;
+let activeObjectUrls = [];
 
 function uvToWorld(u, v) {
   return {
@@ -108,10 +197,6 @@ function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-/**
- * Full-resolution bilinear heightfield lookup in world units.
- * Used identically by terrain mesh vertices, aircraft collision, and camera clamping.
- */
 function sampleHeightWorld(x, z) {
   if (!heightData || gridSize < 2) return 0;
   const u = clamp(x / CONFIG.WORLD_SIZE + 0.5, 0, 1);
@@ -139,9 +224,6 @@ function sampleHeightWorld(x, z) {
   return (h / 65535) * CONFIG.HEIGHT_SCALE;
 }
 
-/**
- * Sample maximum terrain height in a small horizontal footprint (used for camera clearance).
- */
 function sampleMaxTerrainFootprint(x, z, radius) {
   let h = sampleHeightWorld(x, z);
   h = Math.max(h, sampleHeightWorld(x + radius, z));
@@ -151,40 +233,7 @@ function sampleMaxTerrainFootprint(x, z, radius) {
   return h;
 }
 
-async function loadHeightfieldR16(url) {
-  const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error(`Failed to fetch ${url} (HTTP ${res.status})`);
-  }
-  const buf = await res.arrayBuffer();
-  heightByteLength = buf.byteLength;
-  if (buf.byteLength % 2 !== 0) {
-    throw new Error(`Invalid .r16 byte length (${buf.byteLength}): not divisible by 2`);
-  }
-  const count = buf.byteLength / 2;
-  const inferred = Math.round(Math.sqrt(count));
-  if (inferred * inferred !== count) {
-    throw new Error(`Heightfield is not a square 16-bit grid (${count} samples)`);
-  }
-  gridSize = inferred;
-
-  if (CONFIG.HEIGHT_BYTE_ORDER === "big") {
-    const view = new DataView(buf);
-    const out = new Uint16Array(count);
-    for (let i = 0; i < count; i++) {
-      out[i] = view.getUint16(i * 2, false);
-    }
-    heightData = out;
-  } else {
-    // Little-endian (native on Apple Silicon & x86-64; DataView ensures correctness regardless of host endianness)
-    const view = new DataView(buf);
-    const out = new Uint16Array(count);
-    for (let i = 0; i < count; i++) {
-      out[i] = view.getUint16(i * 2, true);
-    }
-    heightData = out;
-  }
-
+function recomputeHeightStats() {
   let lo = 65535;
   let hi = 0;
   for (let i = 0; i < heightData.length; i++) {
@@ -196,6 +245,30 @@ async function loadHeightfieldR16(url) {
   maxU16 = hi;
   maxTerrainHeight = (maxU16 / 65535) * CONFIG.HEIGHT_SCALE;
   cloudCeilingY = maxTerrainHeight * CONFIG.CLOUD_CEILING_RATIO;
+}
+
+async function loadHeightfieldR16(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch ${url} (HTTP ${res.status})`);
+  const buf = await res.arrayBuffer();
+  heightByteLength = buf.byteLength;
+  if (buf.byteLength % 2 !== 0) {
+    throw new Error(`Invalid .r16 byte length (${buf.byteLength})`);
+  }
+  const count = buf.byteLength / 2;
+  const inferred = Math.round(Math.sqrt(count));
+  if (inferred * inferred !== count) {
+    throw new Error(`Heightfield is not a square 16-bit grid (${count} samples)`);
+  }
+  gridSize = inferred;
+  const view = new DataView(buf);
+  const little = CONFIG.HEIGHT_BYTE_ORDER !== "big";
+  const out = new Uint16Array(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getUint16(i * 2, little);
+  }
+  heightData = out;
+  recomputeHeightStats();
 }
 
 function loadTextureOptional(loader, url, required = false) {
@@ -232,10 +305,9 @@ const renderer = new THREE.WebGLRenderer({
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.toneMapping = THREE.NoToneMapping; // Sky, clouds, and terrain run unified AgX in GLSL
+renderer.toneMapping = THREE.NoToneMapping;
 
 const scene = new THREE.Scene();
-
 const camera = new THREE.PerspectiveCamera(
   60,
   window.innerWidth / window.innerHeight,
@@ -249,17 +321,21 @@ const sunDir = new THREE.Vector3(
   CONFIG.SUN_DIRECTION.z
 ).normalize();
 
-// Lighting for non-shader meshes (aircraft & finish ring)
 const dirLight = new THREE.DirectionalLight(0xfff1dc, 2.2);
 dirLight.position.copy(sunDir).multiplyScalar(1000);
 scene.add(dirLight);
 scene.add(new THREE.HemisphereLight(0x9ec0e8, 0x3b483d, 0.95));
 
-// Shader uniform references updated per frame
 let skyUniforms = null;
 let cloudUniforms = null;
 let terrainUniforms = null;
 let catUniforms = null;
+
+let terrainShaderSrcCached = "";
+let terrainMesh = null;
+let activeColorTex = null;
+let activeNormalTex = null;
+let fallbackNormalTex = null;
 
 function buildSkyMaterial(bundledSkyGlsl) {
   skyUniforms = {
@@ -349,17 +425,14 @@ function buildCloudMaterial(bundledCloudsGlsl) {
 }
 
 function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex) {
-  // Fallback 1x1 flat normal texture when normal.png is absent
-  const fallbackNormal = new THREE.DataTexture(
-    new Uint8Array([128, 128, 255, 255]),
-    1,
-    1
-  );
-  fallbackNormal.needsUpdate = true;
+  if (!fallbackNormalTex) {
+    fallbackNormalTex = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
+    fallbackNormalTex.needsUpdate = true;
+  }
 
   terrainUniforms = {
     uColorMap: { value: colorTex },
-    uNormalMap: { value: normalTex || fallbackNormal },
+    uNormalMap: { value: normalTex || fallbackNormalTex },
     uHasNormalMap: { value: normalTex ? 1.0 : 0.0 },
     uNormalStrength: { value: CONFIG.NORMAL_MAP_STRENGTH },
     uNormalFlipY: { value: CONFIG.NORMAL_MAP_FLIP_Y ? -1.0 : 1.0 },
@@ -404,7 +477,6 @@ function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex) {
         vec3 worldN = normalize(vVertexNormal);
         if (uHasNormalMap > 0.5) {
           vec3 mapN = texture(uNormalMap, vUv).xyz * 2.0 - 1.0;
-          // Top-down OpenGL terrain normal map: R=+X, G=+V(-Z), B=+Y(up)
           vec3 mappedWorldN = normalize(vec3(
             mapN.x * uNormalStrength,
             max(mapN.z, 0.05),
@@ -428,7 +500,7 @@ function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex) {
   });
 }
 
-function buildTerrainMesh(material) {
+function buildTerrainGeometry() {
   const segs = Math.min(gridSize - 1, CONFIG.MAX_MESH_SEGMENTS);
   const geom = new THREE.PlaneGeometry(CONFIG.WORLD_SIZE, CONFIG.WORLD_SIZE, segs, segs);
   geom.rotateX(-Math.PI / 2);
@@ -441,10 +513,53 @@ function buildTerrainMesh(material) {
   }
   pos.needsUpdate = true;
   geom.computeVertexNormals();
+  return geom;
+}
 
-  const mesh = new THREE.Mesh(geom, material);
-  mesh.frustumCulled = false;
-  return mesh;
+function configureTerrainTextures(colorTex, normalTex) {
+  const maxAniso = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
+  colorTex.colorSpace = THREE.NoColorSpace;
+  colorTex.anisotropy = maxAniso;
+  colorTex.wrapS = THREE.ClampToEdgeWrapping;
+  colorTex.wrapT = THREE.ClampToEdgeWrapping;
+
+  if (normalTex) {
+    normalTex.colorSpace = THREE.NoColorSpace;
+    normalTex.anisotropy = maxAniso;
+    normalTex.wrapS = THREE.ClampToEdgeWrapping;
+    normalTex.wrapT = THREE.ClampToEdgeWrapping;
+  }
+}
+
+function mountTerrain(colorTex, normalTex) {
+  configureTerrainTextures(colorTex, normalTex);
+
+  if (terrainMesh) {
+    terrainMesh.geometry.dispose();
+    terrainMesh.geometry = buildTerrainGeometry();
+    if (activeColorTex && activeColorTex !== colorTex) activeColorTex.dispose();
+    if (activeNormalTex && activeNormalTex !== normalTex) activeNormalTex.dispose();
+    terrainUniforms.uColorMap.value = colorTex;
+    terrainUniforms.uNormalMap.value = normalTex || fallbackNormalTex;
+    terrainUniforms.uHasNormalMap.value = normalTex ? 1.0 : 0.0;
+    terrainUniforms.uCeilingY.value = cloudCeilingY;
+  } else {
+    const mat = buildTerrainMaterial(terrainShaderSrcCached, colorTex, normalTex);
+    terrainMesh = new THREE.Mesh(buildTerrainGeometry(), mat);
+    terrainMesh.frustumCulled = false;
+    scene.add(terrainMesh);
+  }
+
+  activeColorTex = colorTex;
+  activeNormalTex = normalTex;
+  if (cloudUniforms) {
+    cloudUniforms.uCeilingY.value = cloudCeilingY;
+  }
+  if (cloudPlane) {
+    cloudPlane.position.y = cloudCeilingY;
+  }
+  positionFinishRing();
+  renderHeightDebugCanvas();
 }
 
 // ============================================================================
@@ -465,7 +580,7 @@ function createFlyingCatMesh(bundledCatGlsl) {
 
   const mat = new THREE.ShaderMaterial({
     glslVersion: THREE.GLSL3,
-    side: THREE.BackSide, // Renders reliably even when camera is very close to the bounding box
+    side: THREE.BackSide,
     depthTest: true,
     depthWrite: true,
     uniforms: catUniforms,
@@ -511,13 +626,12 @@ function createFlyingCatMesh(bundledCatGlsl) {
     `,
   });
 
-  // Match CAT_BOX_CENTER (0, 0.12, 0.52) and CAT_BOX_HALF (1.25, 1.05, 3.95) in shaders/src/cat.glsl
   const boxGeom = new THREE.BoxGeometry(2.5, 2.1, 7.9);
   boxGeom.translate(0, 0.12, 0.52);
 
   const mesh = new THREE.Mesh(boxGeom, mat);
   mesh.scale.setScalar(CONFIG.CAT_SCALE);
-  mesh.renderOrder = 1; // After opaque terrain (0), before volumetric cloud ceiling (2)
+  mesh.renderOrder = 1;
   mesh.frustumCulled = false;
   return mesh;
 }
@@ -551,7 +665,6 @@ function createFinishRing() {
   );
   group.add(innerRing);
 
-  // Subtle translucent golden portal disk so it reads clearly from far down the valley
   const portal = new THREE.Mesh(
     new THREE.CircleGeometry(radius * 0.88, 48),
     new THREE.MeshBasicMaterial({
@@ -564,24 +677,36 @@ function createFinishRing() {
   );
   group.add(portal);
 
+  finishRingGroup = group;
+  positionFinishRing();
+  return group;
+}
+
+function positionFinishRing() {
+  if (!finishRingGroup || !heightData) return;
+  const radius = CONFIG.FINISH_POS.radius;
   const world = uvToWorld(CONFIG.FINISH_POS.u, CONFIG.FINISH_POS.v);
   const groundY = sampleHeightWorld(world.x, world.z);
   const centerY = Math.min(
     groundY + CONFIG.FINISH_POS.altitudeOffset,
-    cloudCeilingY - radius * 0.6
+    cloudCeilingY - radius * 0.65
   );
-
   finishCenter.set(world.x, centerY, world.z);
-  group.position.copy(finishCenter);
-  group.rotation.y = CONFIG.FINISH_POS.yawRad || 0;
-  return group;
+  finishRingGroup.position.copy(finishCenter);
+  finishRingGroup.rotation.y = CONFIG.FINISH_POS.yawRad || 0;
 }
 
 // ============================================================================
-// GAME STATE & CONTROLS
+// GAME STATE & SCREEN MANAGEMENT
 // ============================================================================
 const keys = new Set();
-let gameState = "loading"; // "loading" | "playing" | "crashed" | "finished"
+// "loading" | "title" | "valley_preview" | "playing" | "crashed" | "finished"
+let gameState = "loading";
+let isDemoReady = false;
+let isProcessingZip = false;
+let aboutOpen = false;
+let valleyPreviewTimer = null;
+
 let elapsedRunTime = 0;
 let totalTime = 0;
 let frameCount = 0;
@@ -617,17 +742,48 @@ function formatTimer(seconds) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function showTitleScreen(highlightDrop = false) {
+  if (valleyPreviewTimer) {
+    clearTimeout(valleyPreviewTimer);
+    valleyPreviewTimer = null;
+  }
+  gameState = "title";
+  titleScreen.classList.remove("hidden");
+  valleyFoundScreen.classList.remove("visible");
+  statusOverlay.classList.remove("visible");
+  hudTimer.classList.remove("visible");
+  topChrome.classList.remove("dimmed");
+  sideInspectMode = false;
+
+  if (highlightDrop) {
+    dropZone.classList.add("highlight-pulse");
+    setTimeout(() => dropZone.classList.remove("highlight-pulse"), 1800);
+  }
+}
+
 function showStatus(mode, reasonText = "") {
   statusOverlay.classList.add("visible");
+  hudTimer.classList.remove("visible");
+  topChrome.classList.remove("dimmed");
   statusTitle.classList.remove("crashed", "finished");
+
   if (mode === "finished") {
+    const { best, isNewBest } = saveBestTime(currentTerrainKey, elapsedRunTime);
+    statusKicker.textContent = isNewBest ? "NEW BEST · VALLEY COMPLETE" : "VALLEY COMPLETE";
     statusTitle.textContent = formatTimer(elapsedRunTime);
     statusTitle.classList.add("finished");
-    statusSub.textContent = "VALLEY COMPLETE";
+    statusStats.innerHTML =
+      `<span>Time ${formatTimer(elapsedRunTime)}</span>` +
+      `<span>Best ${formatTimer(best)}</span>`;
+    statusRetryBtn.textContent = "R to fly again";
+    statusCustomBtn.style.display = "inline-flex";
   } else {
+    statusKicker.textContent = reasonText || "TERRAIN IMPACT";
     statusTitle.textContent = "CRASHED";
     statusTitle.classList.add("crashed");
-    statusSub.textContent = reasonText;
+    statusStats.innerHTML = `<span>Survived ${formatTimer(elapsedRunTime)}</span>`;
+    statusRetryBtn.textContent = "R to retry";
+    statusCustomBtn.style.display = "inline-flex";
   }
 }
 
@@ -635,18 +791,46 @@ function hideStatus() {
   statusOverlay.classList.remove("visible");
 }
 
-function resetRun() {
-  const startWorld = uvToWorld(CONFIG.START_POS.u, CONFIG.START_POS.v);
-  const groundY = sampleHeightWorld(startWorld.x, startWorld.z);
-  const startY = Math.min(
-    groundY + CONFIG.START_POS.altitudeOffset,
-    cloudCeilingY - 25
-  );
+function startFlight() {
+  if (isNoKeyboardDevice || !heightData || isProcessingZip) return;
+  if (valleyPreviewTimer) {
+    clearTimeout(valleyPreviewTimer);
+    valleyPreviewTimer = null;
+  }
+  titleScreen.classList.add("hidden");
+  valleyFoundScreen.classList.remove("visible");
+  aboutModal.classList.remove("visible");
+  aboutOpen = false;
+  resetRun();
+}
 
-  craftPos.set(startWorld.x, startY, startWorld.z);
+function resetRun() {
+  if (isNoKeyboardDevice || !heightData) return;
+  const approachFinish = new URLSearchParams(window.location.search).get("approach") === "finish";
+  if (approachFinish && finishRingGroup) {
+    const startW = uvToWorld(CONFIG.START_POS.u, CONFIG.START_POS.v);
+    yaw = Math.atan2(-(finishCenter.x - startW.x), -(finishCenter.z - startW.z));
+    const fx0 = -Math.sin(yaw);
+    const fz0 = -Math.cos(yaw);
+    const spawnX = finishCenter.x - fx0 * 155;
+    const spawnZ = finishCenter.z - fz0 * 155;
+    craftPos.set(
+      spawnX,
+      Math.max(finishCenter.y, sampleHeightWorld(spawnX, spawnZ) + 28),
+      spawnZ
+    );
+  } else {
+    const startWorld = uvToWorld(CONFIG.START_POS.u, CONFIG.START_POS.v);
+    const groundY = sampleHeightWorld(startWorld.x, startWorld.z);
+    const startY = Math.min(
+      groundY + CONFIG.START_POS.altitudeOffset,
+      cloudCeilingY - 25
+    );
+    craftPos.set(startWorld.x, startY, startWorld.z);
+    yaw = CONFIG.START_POS.headingRad || 0;
+  }
   prevCraftPos.copy(craftPos);
 
-  yaw = CONFIG.START_POS.headingRad || 0;
   pitch = 0;
   yawVel = 0;
   pitchVel = 0;
@@ -656,6 +840,8 @@ function resetRun() {
   gameState = "playing";
 
   hudTimer.textContent = formatTimer(0);
+  hudTimer.classList.add("visible");
+  topChrome.classList.add("dimmed");
   hideStatus();
 
   if (aircraft) {
@@ -664,7 +850,6 @@ function resetRun() {
     aircraft.rotation.set(pitch, yaw, bankAngle);
   }
 
-  // Place chase camera immediately behind aircraft on reset (clamped above terrain)
   const fx = -Math.sin(yaw);
   const fz = -Math.cos(yaw);
   camPos.set(
@@ -684,8 +869,63 @@ function resetRun() {
 }
 
 /**
- * Shortest distance from point P to line segment AB (prevents tunneling through finish ring).
+ * Gentle scenic orbit & gliding cat shown live behind Title / Valley Found / About screens.
  */
+function updateOrbitBackdrop(t) {
+  if (!heightData || !aircraft) return;
+  // Center the scenic showcase near the dramatic mid-valley corridor
+  const focusU = (CONFIG.START_POS.u * 0.62 + CONFIG.FINISH_POS.u * 0.38);
+  const focusV = (CONFIG.START_POS.v * 0.62 + CONFIG.FINISH_POS.v * 0.38);
+  const centerW = uvToWorld(focusU, focusV);
+
+  const orbitR = 145;
+  const angle = t * 0.14;
+  const cx = centerW.x + Math.cos(angle) * orbitR;
+  const cz = centerW.z + Math.sin(angle) * orbitR * 0.65;
+  const groundBelowCat = sampleMaxTerrainFootprint(cx, cz, 24);
+  const cy = clamp(
+    Math.max(groundBelowCat + 68, maxTerrainHeight * 0.38),
+    groundBelowCat + 42,
+    cloudCeilingY - 48
+  );
+
+  // Tangent direction of the cat's gentle soaring oval
+  const vx = -Math.sin(angle) * orbitR;
+  const vz = Math.cos(angle) * orbitR * 0.65;
+  const catYaw = Math.atan2(-vx, -vz);
+
+  craftPos.set(cx, cy, cz);
+  yaw = catYaw;
+  pitch = Math.sin(t * 0.45) * 0.05;
+  bankAngle = 0.24; // gentle graceful soaring bank
+  tailLag = 0.26;
+
+  aircraft.position.copy(craftPos);
+  aircraft.rotation.order = "YXZ";
+  aircraft.rotation.set(pitch, yaw, bankAngle);
+
+  // Slow cinematic camera drifting behind & slightly off-quarter of the soaring cat
+  const camAng = t * 0.11;
+  const fx = -Math.sin(catYaw);
+  const fz = -Math.cos(catYaw);
+  const rx = Math.cos(catYaw);
+  const rz = -Math.sin(catYaw);
+  const sideBias = Math.sin(camAng) * 14;
+  const backDist = 20 + Math.cos(camAng) * 4;
+
+  camPos.set(
+    cx - fx * backDist + rx * sideBias,
+    cy + 5.8 + Math.sin(t * 0.25) * 2.2,
+    cz - fz * backDist + rz * sideBias
+  );
+  const camGround = sampleMaxTerrainFootprint(camPos.x, camPos.z, 8);
+  camPos.y = clamp(Math.max(camPos.y, camGround + 16), camGround + 12, cloudCeilingY - 8);
+
+  camLookTarget.set(cx + fx * 36, cy - 2.0, cz + fz * 36);
+  camera.position.copy(camPos);
+  camera.lookAt(camLookTarget);
+}
+
 function distPointToSegment(p, a, b) {
   const abx = b.x - a.x;
   const aby = b.y - a.y;
@@ -702,7 +942,209 @@ function distPointToSegment(p, a, b) {
 }
 
 // ============================================================================
-// DEBUG VIEWS: H (RAW HEIGHTFIELD) & M (TOP-DOWN MAP)
+// CUSTOM TERRABANANA ZIP FLOW (100% CLIENT-SIDE WEB WORKER)
+// ============================================================================
+let terrainWorker = null;
+
+function ensureTerrainWorker() {
+  if (!terrainWorker) {
+    terrainWorker = new Worker("./workers/terrain-worker.js", { type: "module" });
+  }
+  return terrainWorker;
+}
+
+function renderValleyFoundPreview(name, route, backdropImg) {
+  valleyFoundName.textContent = name;
+  const ctx = valleyFoundCanvas.getContext("2d");
+  const w = valleyFoundCanvas.width;
+  const h = valleyFoundCanvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+  if (backdropImg) {
+    ctx.drawImage(backdropImg, 0, 0, w, h);
+    ctx.fillStyle = "rgba(8, 12, 18, 0.24)";
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    ctx.drawImage(debugHeightCanvas, 0, 0, w, h);
+  }
+
+  // Draw discovered low valley route polyline
+  if (route.waypoints && route.waypoints.length > 1) {
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i < route.waypoints.length; i++) {
+      const x = route.waypoints[i].u * w;
+      const y = route.waypoints[i].v * h;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = "rgba(240, 201, 122, 0.38)";
+    ctx.lineWidth = 7;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.stroke();
+
+    ctx.strokeStyle = "#fff1c2";
+    ctx.lineWidth = 2.4;
+    ctx.setLineDash([6, 5]);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Start marker
+  const sx = route.startPos.u * w;
+  const sy = route.startPos.v * h;
+  ctx.beginPath();
+  ctx.arc(sx, sy, 7, 0, Math.PI * 2);
+  ctx.fillStyle = "#34d399";
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "#06281c";
+  ctx.stroke();
+
+  // Finish marker
+  const fx = route.finishPos.u * w;
+  const fy = route.finishPos.v * h;
+  ctx.beginPath();
+  ctx.arc(fx, fy, 8, 0, Math.PI * 2);
+  ctx.strokeStyle = "#ffd15c";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  ctx.font = "600 11px ui-monospace, monospace";
+  ctx.fillStyle = "#ffffff";
+  ctx.textAlign = sx > w * 0.75 ? "right" : "left";
+  ctx.fillText("START", sx > w * 0.75 ? sx - 12 : sx + 12, sy + 4);
+  ctx.fillStyle = "#ffe59e";
+  ctx.textAlign = fx > w * 0.75 ? "right" : "left";
+  ctx.fillText("FINISH", fx > w * 0.75 ? fx - 12 : fx + 12, fy + 4);
+  ctx.textAlign = "left";
+
+  const maxPct = Math.round(route.maxElev * 100);
+  const ceilPct = Math.round(route.cloudCeilingRatio * 100);
+  valleyFoundMeta.textContent = `Valley peak ${maxPct}% · Cloud ceiling ${ceilPct}% · ${gridSize}×${gridSize}`;
+
+  // Animate 2-second countdown line then launch flight
+  valleyCountdownFill.style.transition = "none";
+  valleyCountdownFill.style.width = "0%";
+  titleScreen.classList.add("hidden");
+  statusOverlay.classList.remove("visible");
+  valleyFoundScreen.classList.add("visible");
+  gameState = "valley_preview";
+
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      valleyCountdownFill.style.transition = "width 2000ms linear";
+      valleyCountdownFill.style.width = "100%";
+    });
+  });
+
+  if (valleyPreviewTimer) clearTimeout(valleyPreviewTimer);
+  valleyPreviewTimer = setTimeout(() => {
+    valleyPreviewTimer = null;
+    if (gameState === "valley_preview") {
+      if (isNoKeyboardDevice) {
+        showTitleScreen(false);
+      } else {
+        startFlight();
+      }
+    }
+  }, 2000);
+}
+
+async function handleZipFile(file) {
+  if (!file || isProcessingZip) return;
+  showDropError("");
+
+  if (!file.name.toLowerCase().endsWith(".zip") && file.type && !file.type.includes("zip")) {
+    showDropError("Please drop a TerraBanana Map bundle (.zip) file.");
+    return;
+  }
+
+  isProcessingZip = true;
+  setProgress(0.06, `Reading ${file.name}…`);
+
+  try {
+    const buffer = await file.arrayBuffer();
+    const worker = ensureTerrainWorker();
+
+    const result = await new Promise((resolve, reject) => {
+      worker.onmessage = (ev) => {
+        const d = ev.data;
+        if (d.type === "progress") {
+          setProgress(d.value * 0.9, d.label);
+        } else if (d.type === "error") {
+          reject(new Error(d.message));
+        } else if (d.type === "done") {
+          resolve(d);
+        }
+      };
+      worker.onerror = () => {
+        reject(new Error("Something went wrong reading that bundle in your browser."));
+      };
+      worker.postMessage(
+        { type: "processZip", buffer, fileName: file.name, worldSize: CONFIG.WORLD_SIZE },
+        [buffer]
+      );
+    });
+
+    setProgress(0.94, "Building 3D mountain…");
+
+    // Revoke any previous custom blob URLs
+    for (const u of activeObjectUrls) URL.revokeObjectURL(u);
+    activeObjectUrls = [];
+
+    const colorBlob = new Blob([result.colorBytes], { type: result.colorMime });
+    const colorUrl = URL.createObjectURL(colorBlob);
+    activeObjectUrls.push(colorUrl);
+
+    let normalUrl = null;
+    if (result.normalBytes) {
+      const normalBlob = new Blob([result.normalBytes], { type: result.normalMime });
+      normalUrl = URL.createObjectURL(normalBlob);
+      activeObjectUrls.push(normalUrl);
+    }
+
+    const texLoader = new THREE.TextureLoader();
+    const [colorTex, normalTex, backdropImg] = await Promise.all([
+      loadTextureOptional(texLoader, colorUrl, true),
+      normalUrl ? loadTextureOptional(texLoader, normalUrl, false) : Promise.resolve(null),
+      loadImageOptional(colorUrl),
+    ]);
+
+    // Apply custom terrain data & discovered route
+    heightData = result.heightData;
+    gridSize = result.gridSize;
+    heightByteLength = heightData.byteLength;
+    CONFIG.HEIGHT_BYTE_ORDER = result.byteOrder;
+    CONFIG.TERRAIN_WORLD_METRES = result.worldM;
+    CONFIG.TERRAIN_HEIGHT_METRES = result.reliefM;
+    CONFIG.HEIGHT_SCALE = result.heightScale;
+    CONFIG.CLOUD_CEILING_RATIO = result.route.cloudCeilingRatio;
+    CONFIG.START_POS = result.route.startPos;
+    CONFIG.FINISH_POS = result.route.finishPos;
+
+    currentTerrainName = result.name;
+    currentTerrainKey = `custom::${result.name}::${result.origGridSize}::${Math.round(result.worldM)}x${Math.round(result.reliefM)}`;
+    currentTerrainLabel = `${file.name} (height.r16)`;
+    activeRouteWaypoints = result.route.waypoints;
+    mapBackdropImage = backdropImg;
+
+    recomputeHeightStats();
+    mountTerrain(colorTex, normalTex);
+    hideProgress();
+    isProcessingZip = false;
+
+    renderValleyFoundPreview(result.name, result.route, backdropImg);
+  } catch (err) {
+    hideProgress();
+    isProcessingZip = false;
+    showDropError(err.message || "Could not load that TerraBanana bundle.");
+  }
+}
+
+// ============================================================================
+// HIDDEN DEBUG VIEWS: H (RAW HEIGHTFIELD) & M (TOP-DOWN MAP)
 // ============================================================================
 function renderHeightDebugCanvas() {
   if (!heightData || gridSize === 0) return;
@@ -719,7 +1161,6 @@ function renderHeightDebugCanvas() {
     const rowOff = sy * gridSize;
     for (let x = 0; x < viewSize; x++) {
       const sx = Math.floor((x / viewSize) * gridSize);
-      // Raw upper 8 bits of uint16 so endianness or range errors are immediately visible
       const gray = heightData[rowOff + sx] >> 8;
       const o = (y * viewSize + x) * 4;
       out[o] = gray;
@@ -731,7 +1172,7 @@ function renderHeightDebugCanvas() {
   ctx.putImageData(img, 0, 0);
 
   debugHeightMeta.textContent =
-    `File: ${CONFIG.TERRAIN_DIR}/height.r16 (${heightByteLength.toLocaleString()} B)\n` +
+    `File: ${currentTerrainLabel} (${heightByteLength.toLocaleString()} B)\n` +
     `Grid: ${gridSize}×${gridSize} | Endian: ${CONFIG.HEIGHT_BYTE_ORDER}-endian uint16\n` +
     `Scale: ${CONFIG.TERRAIN_WORLD_METRES} m × ${CONFIG.TERRAIN_HEIGHT_METRES} m relief (max ${maxTerrainHeight.toFixed(1)} u)\n` +
     `Range: ${minU16}..${maxU16} | Cloud ceiling (${Math.round(CONFIG.CLOUD_CEILING_RATIO * 100)}%): ${cloudCeilingY.toFixed(1)} u (u16 ${ceilU16})`;
@@ -752,7 +1193,6 @@ function renderMapDebugCanvas() {
     ctx.drawImage(debugHeightCanvas, 0, 0, w, h);
   }
 
-  // Subtle coordinate grid
   ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
   ctx.lineWidth = 1;
   for (let i = 1; i < 4; i++) {
@@ -765,7 +1205,22 @@ function renderMapDebugCanvas() {
     ctx.stroke();
   }
 
-  // Start marker (green)
+  if (activeRouteWaypoints && activeRouteWaypoints.length > 1) {
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i < activeRouteWaypoints.length; i++) {
+      const px = activeRouteWaypoints[i].u * w;
+      const py = activeRouteWaypoints[i].v * h;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = "rgba(255, 224, 130, 0.72)";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   const sx = CONFIG.START_POS.u * w;
   const sy = CONFIG.START_POS.v * h;
   ctx.beginPath();
@@ -780,7 +1235,6 @@ function renderMapDebugCanvas() {
   ctx.textAlign = "left";
   ctx.fillText("START", Math.max(6, sx - 14), sy + 20);
 
-  // Finish marker (gold)
   const fx = CONFIG.FINISH_POS.u * w;
   const fy = CONFIG.FINISH_POS.v * h;
   ctx.beginPath();
@@ -798,14 +1252,12 @@ function renderMapDebugCanvas() {
   }
   ctx.textAlign = "left";
 
-  // Aircraft marker (cyan chevron showing live position & heading)
   const craftUv = worldToUv(craftPos.x, craftPos.z);
   const cx = clamp(craftUv.u, 0, 1) * w;
   const cy = clamp(craftUv.v, 0, 1) * h;
 
   ctx.save();
   ctx.translate(cx, cy);
-  // Canvas Y points down (+Z), yaw=0 faces North (-Z = up on canvas), +yaw turns West (-X = left)
   ctx.rotate(-yaw);
   ctx.beginPath();
   ctx.moveTo(0, -10);
@@ -820,7 +1272,6 @@ function renderMapDebugCanvas() {
   ctx.stroke();
   ctx.restore();
 
-  // Clicked placement marker
   if (clickedMapUv) {
     const px = clickedMapUv.u * w;
     const py = clickedMapUv.v * h;
@@ -844,7 +1295,7 @@ function renderMapDebugCanvas() {
     const ch = sampleHeightWorld(cw.x, cw.z);
     info += `\nPicked: { u: ${clickedMapUv.u.toFixed(3)}, v: ${clickedMapUv.v.toFixed(3)} } (h=${ch.toFixed(1)} u)`;
   } else {
-    info += `\nClick map to pick { u, v } for START_POS / FINISH_POS`;
+    info += `\nClick map to pick { u, v }`;
   }
   debugMapMeta.textContent = info;
 }
@@ -863,8 +1314,99 @@ debugMapCanvas.addEventListener("click", (e) => {
 });
 
 // ============================================================================
-// INPUT HANDLING
+// UI EVENT WIRING (BUTTONS, DRAG & DROP, FULLSCREEN, KEYBOARD)
 // ============================================================================
+playDemoBtn.addEventListener("click", () => {
+  if (isDemoReady) startFlight();
+});
+
+statusRetryBtn.addEventListener("click", () => {
+  if (gameState === "crashed" || gameState === "finished") resetRun();
+});
+
+statusCustomBtn.addEventListener("click", () => {
+  showTitleScreen(true);
+});
+
+aboutBtn.addEventListener("click", () => {
+  aboutOpen = true;
+  aboutModal.classList.add("visible");
+});
+
+aboutCloseBtn.addEventListener("click", () => {
+  aboutOpen = false;
+  aboutModal.classList.remove("visible");
+});
+
+aboutModal.addEventListener("click", (e) => {
+  if (e.target === aboutModal) {
+    aboutOpen = false;
+    aboutModal.classList.remove("visible");
+  }
+});
+
+fullscreenBtn.addEventListener("click", async () => {
+  try {
+    if (!document.fullscreenElement) {
+      await document.documentElement.requestFullscreen();
+    } else {
+      await document.exitFullscreen();
+    }
+  } catch {
+    // Fullscreen blocked by browser policy
+  }
+});
+
+// Drop zone click & keyboard activation
+dropZone.addEventListener("click", () => {
+  if (!isProcessingZip) zipFileInput.click();
+});
+
+dropZone.addEventListener("keydown", (e) => {
+  if ((e.code === "Enter" || e.code === "Space") && !isProcessingZip) {
+    e.preventDefault();
+    zipFileInput.click();
+  }
+});
+
+zipFileInput.addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  if (file) handleZipFile(file);
+  zipFileInput.value = "";
+});
+
+// Full-window drag-and-drop support
+let dragDepth = 0;
+window.addEventListener("dragenter", (e) => {
+  e.preventDefault();
+  dragDepth += 1;
+  dragScrim.classList.add("visible");
+  dropZone.classList.add("dragover");
+});
+
+window.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+});
+
+window.addEventListener("dragleave", (e) => {
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    dragScrim.classList.remove("visible");
+    dropZone.classList.remove("dragover");
+  }
+});
+
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  dragScrim.classList.remove("visible");
+  dropZone.classList.remove("dragover");
+  const file = e.dataTransfer?.files?.[0];
+  if (file) handleZipFile(file);
+});
+
 window.addEventListener("keydown", (e) => {
   const code = e.code;
   if (
@@ -874,26 +1416,53 @@ window.addEventListener("keydown", (e) => {
     code === "ArrowRight" ||
     code === "Space"
   ) {
-    e.preventDefault();
+    if (document.activeElement !== dropZone) {
+      e.preventDefault();
+    }
   }
   keys.add(code);
-
   if (e.repeat) return;
 
-  if (code === "KeyR" && gameState !== "loading") {
+  if (code === "Escape") {
+    if (aboutOpen) {
+      aboutOpen = false;
+      aboutModal.classList.remove("visible");
+      return;
+    }
+    if (gameState === "playing" || gameState === "crashed" || gameState === "finished") {
+      showTitleScreen(false);
+      return;
+    }
+  }
+
+  if (aboutOpen) return;
+
+  if ((code === "Enter" || code === "Space") && gameState === "title" && isDemoReady && !isProcessingZip) {
+    if (document.activeElement !== dropZone && document.activeElement !== aboutBtn) {
+      startFlight();
+      return;
+    }
+  }
+
+  if ((code === "Enter" || code === "Space") && gameState === "valley_preview") {
+    startFlight();
+    return;
+  }
+
+  if (code === "KeyR" && (gameState === "playing" || gameState === "crashed" || gameState === "finished")) {
     resetRun();
-  } else if (code === "KeyH") {
+  } else if (code === "KeyH" && heightData) {
     showHeightDebug = !showHeightDebug;
     if (showHeightDebug) showMapDebug = false;
     debugHeightPanel.classList.toggle("visible", showHeightDebug);
     debugMapPanel.classList.toggle("visible", showMapDebug);
-  } else if (code === "KeyM") {
+  } else if (code === "KeyM" && heightData) {
     showMapDebug = !showMapDebug;
     if (showMapDebug) showHeightDebug = false;
     debugMapPanel.classList.toggle("visible", showMapDebug);
     debugHeightPanel.classList.toggle("visible", showHeightDebug);
     if (showMapDebug) renderMapDebugCanvas();
-  } else if (code === "KeyC") {
+  } else if (code === "KeyC" && gameState === "playing") {
     sideInspectMode = !sideInspectMode;
   }
 });
@@ -923,22 +1492,23 @@ function animate(now) {
   lastTs = now;
   frameCount += 1;
 
-  if (gameState === "playing") {
+  if (gameState === "title" || gameState === "valley_preview") {
+    totalTime += dt;
+    updateOrbitBackdrop(totalTime);
+  } else if (gameState === "playing") {
     totalTime += dt;
     elapsedRunTime += dt;
     hudTimer.textContent = formatTimer(elapsedRunTime);
 
-    // Read controls: WASD + Arrow keys
     const left = keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0;
     const right = keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0;
     const up = keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0;
     const down = keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0;
 
-    const turnInput = left - right; // +1 = left (+yaw), -1 = right (-yaw)
-    const rawPitchInput = up - down; // +1 = W/Up, -1 = S/Down
+    const turnInput = left - right;
+    const rawPitchInput = up - down;
     const pitchInput = CONFIG.INVERT_PITCH ? -rawPitchInput : rawPitchInput;
 
-    // Smooth exponential damping for slightly floaty alpine glider feel
     const yawAlpha = 1 - Math.exp(-CONFIG.TURN_SMOOTHING * dt);
     const pitchAlpha = 1 - Math.exp(-CONFIG.PITCH_SMOOTHING * dt);
     const bankAlpha = 1 - Math.exp(-CONFIG.BANK_SMOOTHING * dt);
@@ -949,7 +1519,6 @@ function animate(now) {
     yaw += yawVel * dt;
     pitch = clamp(pitch + pitchVel * dt, -CONFIG.MAX_PITCH, CONFIG.MAX_PITCH);
 
-    // Gently auto-level pitch slightly when no vertical input is held? Keep subtle so flight feels smooth
     if (pitchInput === 0) {
       pitch *= Math.exp(-0.35 * dt);
     }
@@ -957,12 +1526,10 @@ function animate(now) {
     const targetBank = clamp((yawVel / Math.max(CONFIG.TURN_RATE, 0.01)) * CONFIG.MAX_BANK, -CONFIG.MAX_BANK, CONFIG.MAX_BANK);
     bankAngle += (targetBank - bankAngle) * bankAlpha;
 
-    // Tail lags slightly behind turn inertia (sweeps outward opposite the turn)
     const tailAlpha = 1 - Math.exp(-CONFIG.TAIL_LAG_SMOOTHING * dt);
     const targetTailLag = clamp((yawVel / Math.max(CONFIG.TURN_RATE, 0.01)) * 0.9, -1.0, 1.0);
     tailLag += (targetTailLag - tailLag) * tailAlpha;
 
-    // Constant-speed forward vector
     const cosPitch = Math.cos(pitch);
     const fx = -Math.sin(yaw) * cosPitch;
     const fy = Math.sin(pitch);
@@ -976,7 +1543,7 @@ function animate(now) {
     aircraft.position.copy(craftPos);
     aircraft.rotation.set(pitch, yaw, bankAngle);
 
-    // 1. Finish ring check (segment distance prevents tunneling)
+    // 1. Finish ring check
     if (distPointToSegment(finishCenter, prevCraftPos, craftPos) <= CONFIG.FINISH_POS.radius) {
       gameState = "finished";
       showStatus("finished");
@@ -993,7 +1560,7 @@ function animate(now) {
       }
     }
 
-    // 3. Cloud ceiling check (entering cloud ceiling ends the run)
+    // 3. Cloud ceiling check
     if (gameState === "playing" && craftPos.y >= cloudCeilingY) {
       craftPos.y = cloudCeilingY;
       aircraft.position.copy(craftPos);
@@ -1002,7 +1569,6 @@ function animate(now) {
     }
 
     if (sideInspectMode) {
-      // Close side-profile view perpendicular to the cat's heading for silhouette & fur inspection
       const rx = Math.cos(yaw);
       const rz = -Math.sin(yaw);
       const sideDist = 11.2;
@@ -1019,7 +1585,6 @@ function animate(now) {
       camera.position.copy(camPos);
       camera.lookAt(camLookTarget);
     } else {
-      // Chase camera (smoothed, always clamped above terrain)
       const camSmooth = 1 - Math.exp(-CONFIG.CAMERA_SMOOTHING * dt);
       const desiredCamX = craftPos.x - fx * CONFIG.CAMERA_DISTANCE;
       const desiredCamY = craftPos.y - fy * (CONFIG.CAMERA_DISTANCE * 0.45) + CONFIG.CAMERA_HEIGHT;
@@ -1029,16 +1594,10 @@ function animate(now) {
       camPos.y += (desiredCamY - camPos.y) * camSmooth;
       camPos.z += (desiredCamZ - camPos.z) * camSmooth;
 
-      // Hard terrain clamp so camera NEVER goes inside a mountain
       const camTerrainH = sampleMaxTerrainFootprint(camPos.x, camPos.z, 4.5);
       const minCamY = camTerrainH + CONFIG.CAMERA_TERRAIN_MARGIN;
-      if (camPos.y < minCamY) {
-        camPos.y = minCamY;
-      }
-      // Keep camera just under the cloud deck during normal flight
-      if (camPos.y > cloudCeilingY - 2.0) {
-        camPos.y = cloudCeilingY - 2.0;
-      }
+      if (camPos.y < minCamY) camPos.y = minCamY;
+      if (camPos.y > cloudCeilingY - 2.0) camPos.y = cloudCeilingY - 2.0;
 
       const desiredLookX = craftPos.x + fx * CONFIG.CAMERA_LOOK_AHEAD;
       const desiredLookY = craftPos.y + fy * (CONFIG.CAMERA_LOOK_AHEAD * 0.5) + 1.5;
@@ -1052,19 +1611,13 @@ function animate(now) {
     }
   }
 
-  // Keep sky dome & cloud plane centered on camera X/Z so horizon stays seamless
-  if (skyDome) {
-    skyDome.position.copy(camera.position);
-  }
-  if (cloudPlane) {
-    cloudPlane.position.set(camera.position.x, cloudCeilingY, camera.position.z);
-  }
+  if (skyDome) skyDome.position.copy(camera.position);
+  if (cloudPlane) cloudPlane.position.set(camera.position.x, cloudCeilingY, camera.position.z);
   if (finishRingGroup) {
     finishRingGroup.children[0].rotation.z = totalTime * 0.55;
     finishRingGroup.children[1].rotation.z = -totalTime * 0.85;
   }
 
-  // Update shader uniforms
   if (skyUniforms) {
     skyUniforms.uTime.value = totalTime;
     skyUniforms.uFrame.value = frameCount;
@@ -1108,13 +1661,13 @@ function animate(now) {
 // ============================================================================
 async function init() {
   try {
-    loadingText.textContent = `Loading ${CONFIG.TERRAIN_DIR}/height.r16 & shaders…`;
+    setProgress(0.14, "Loading shaders & terrain…");
 
-    // Read terrain.json if present so height scale matches real-world worldSizeMetres / heightRangeMetres
     try {
       const metaRes = await fetch(`${CONFIG.TERRAIN_DIR}/terrain.json`);
       if (metaRes.ok) {
         const meta = await metaRes.json();
+        if (meta.name) currentTerrainName = meta.name;
         if (meta.worldSizeMetres && meta.heightRangeMetres) {
           CONFIG.TERRAIN_WORLD_METRES = meta.worldSizeMetres;
           CONFIG.TERRAIN_HEIGHT_METRES = meta.heightRangeMetres;
@@ -1125,11 +1678,14 @@ async function init() {
         }
       }
     } catch {
-      // Optional for synthetic test terrain
+      // Optional metadata
     }
 
     const colorUrl = `${CONFIG.TERRAIN_DIR}/${CONFIG.COLOR_MAP_FILE}`;
+    const normalUrl = `${CONFIG.TERRAIN_DIR}/${CONFIG.NORMAL_MAP_FILE}`;
     const texLoader = new THREE.TextureLoader();
+
+    setProgress(0.45, "Loading heightfield & maps…");
     const [
       skyShaderSrc,
       cloudsShaderSrc,
@@ -1137,7 +1693,7 @@ async function init() {
       catShaderSrc,
       ,
       colorTex,
-      normalTex,
+      normalTexPrimary,
       backdropImg,
     ] = await Promise.all([
       fetch("./shaders/sky.glsl").then((r) => {
@@ -1158,61 +1714,56 @@ async function init() {
       }),
       loadHeightfieldR16(`${CONFIG.TERRAIN_DIR}/height.r16`),
       loadTextureOptional(texLoader, colorUrl, true),
-      loadTextureOptional(texLoader, `${CONFIG.TERRAIN_DIR}/normal.png`, false),
+      loadTextureOptional(texLoader, normalUrl, false),
       loadImageOptional(colorUrl),
     ]);
 
+    const normalTex =
+      normalTexPrimary ||
+      (CONFIG.NORMAL_MAP_FILE !== "normal.png"
+        ? await loadTextureOptional(texLoader, `${CONFIG.TERRAIN_DIR}/normal.png`, false)
+        : null);
+
+    setProgress(0.85, "Building canyon…");
+    terrainShaderSrcCached = terrainShaderSrc;
     mapBackdropImage = backdropImg;
-
-    // Color texture stays in raw sRGB bytes because evalTerrain decodes with srgbToLinear()
-    colorTex.colorSpace = THREE.NoColorSpace;
-    colorTex.anisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
-    colorTex.wrapS = THREE.ClampToEdgeWrapping;
-    colorTex.wrapT = THREE.ClampToEdgeWrapping;
-
-    if (normalTex) {
-      normalTex.colorSpace = THREE.NoColorSpace;
-      normalTex.anisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
-      normalTex.wrapS = THREE.ClampToEdgeWrapping;
-      normalTex.wrapT = THREE.ClampToEdgeWrapping;
-    }
+    currentTerrainKey = `demo::${gridSize}::${CONFIG.TERRAIN_WORLD_METRES}x${CONFIG.TERRAIN_HEIGHT_METRES}`;
 
     // 1. Sky dome
-    const skyMat = buildSkyMaterial(skyShaderSrc);
-    skyDome = new THREE.Mesh(new THREE.SphereGeometry(CONFIG.WORLD_SIZE * 4.2, 32, 20), skyMat);
+    skyDome = new THREE.Mesh(
+      new THREE.SphereGeometry(CONFIG.WORLD_SIZE * 4.2, 32, 20),
+      buildSkyMaterial(skyShaderSrc)
+    );
     skyDome.renderOrder = -2;
     scene.add(skyDome);
 
-    // 2. Terrain mesh directly from height.r16
-    const terrainMat = buildTerrainMaterial(terrainShaderSrc, colorTex, normalTex);
-    const terrainMesh = buildTerrainMesh(terrainMat);
-    scene.add(terrainMesh);
-
-    // 3. Volumetric cloud ceiling canopy at y = cloudCeilingY
-    const cloudMat = buildCloudMaterial(cloudsShaderSrc);
+    // 2. Cloud ceiling canopy
     const cloudGeom = new THREE.PlaneGeometry(CONFIG.WORLD_SIZE * 6, CONFIG.WORLD_SIZE * 6, 1, 1);
-    cloudGeom.rotateX(Math.PI / 2); // face downward toward valley
-    cloudPlane = new THREE.Mesh(cloudGeom, cloudMat);
+    cloudGeom.rotateX(Math.PI / 2);
+    cloudPlane = new THREE.Mesh(cloudGeom, buildCloudMaterial(cloudsShaderSrc));
     cloudPlane.position.y = cloudCeilingY;
     cloudPlane.renderOrder = 2;
     cloudPlane.frustumCulled = false;
     scene.add(cloudPlane);
 
-    // 4. Flying Cat (SDF raymarch) & Finish Ring
+    // 3. Flying Cat & Finish Ring
     aircraft = createFlyingCatMesh(catShaderSrc);
     scene.add(aircraft);
 
     finishRingGroup = createFinishRing();
     scene.add(finishRingGroup);
 
-    // Prepare H debug view immediately
-    renderHeightDebugCanvas();
+    // 4. Mount demo terrain mesh
+    mountTerrain(colorTex, normalTex);
 
-    // Start run
-    resetRun();
-    loadingOverlay.classList.add("hidden");
+    // Start live orbiting title backdrop immediately
+    isDemoReady = true;
+    playDemoBtn.disabled = false;
+    gameState = "title";
+    updateOrbitBackdrop(0);
+    hideProgress();
 
-    // Expose tiny read-only debug handle on window for verification & tuning
+    // Test hook for finish/state inspection
     window.__VALLEY_FLIGHT__ = {
       CONFIG,
       getState: () => ({
@@ -1221,21 +1772,28 @@ async function init() {
         gridSize,
         maxTerrainHeight,
         cloudCeilingY,
+        terrainName: currentTerrainName,
         pos: { x: craftPos.x, y: craftPos.y, z: craftPos.z },
+        finishCenter: { x: finishCenter.x, y: finishCenter.y, z: finishCenter.z },
         terrainBelow: sampleHeightWorld(craftPos.x, craftPos.z),
-        yaw,
-        pitch,
-        bankAngle,
       }),
-      sampleHeightWorld,
+      startFlight,
       resetRun,
+      showTitleScreen,
+      // Allows deterministic finish-screen verification in tests without changing normal play
+      triggerFinishForTest: () => {
+        if (gameState !== "playing") startFlight();
+        elapsedRunTime = 34.2;
+        gameState = "finished";
+        showStatus("finished");
+      },
     };
 
     lastTs = performance.now();
     requestAnimationFrame(animate);
   } catch (err) {
     console.error("[Valley Flight] Initialization failed:", err);
-    loadingText.textContent = `Error: ${err.message}`;
+    setProgress(1, `Error: ${err.message}`);
   }
 }
 
