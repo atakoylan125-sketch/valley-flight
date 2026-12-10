@@ -32,11 +32,15 @@ const CONFIG = {
   // Cloud ceiling & collision
   CLOUD_CEILING_RATIO: 0.85,   // Cloud ceiling sits at 85% of max loaded terrain height
   CLOUD_THICKNESS: 135,        // Volumetric cloud slab thickness above ceilingY
-  COLLISION_MARGIN: 3.8,       // Aircraft crash clearance above terrain surface
+  COLLISION_MARGIN: 3.0,       // Flyer crash clearance above terrain surface (sized to cat)
+
+  // Flying cat SDF scale & motion
+  CAT_SCALE: 1.55,             // World scale of the raymarched cat sculpture
+  TAIL_LAG_SMOOTHING: 2.8,     // Slower than bank so the tail trails smoothly behind turns
 
   // Chase camera
-  CAMERA_DISTANCE: 23,
-  CAMERA_HEIGHT: 7.0,
+  CAMERA_DISTANCE: 17.5,
+  CAMERA_HEIGHT: 5.2,
   CAMERA_LOOK_AHEAD: 42,
   CAMERA_SMOOTHING: 6.5,
   CAMERA_TERRAIN_MARGIN: 8.5,  // Camera is always clamped above terrain + this margin
@@ -255,6 +259,7 @@ scene.add(new THREE.HemisphereLight(0x9ec0e8, 0x3b483d, 0.95));
 let skyUniforms = null;
 let cloudUniforms = null;
 let terrainUniforms = null;
+let catUniforms = null;
 
 function buildSkyMaterial(bundledSkyGlsl) {
   skyUniforms = {
@@ -443,86 +448,78 @@ function buildTerrainMesh(material) {
 }
 
 // ============================================================================
-// AIRCRAFT & FINISH RING
+// FLYING CAT (OBJECT-SPACE SDF RAYMARCH) & FINISH RING
 // ============================================================================
-function createAircraftMesh() {
-  const root = new THREE.Group();
+function createFlyingCatMesh(bundledCatGlsl) {
+  catUniforms = {
+    uLocalCamPos: { value: new THREE.Vector3() },
+    uModelRot: { value: new THREE.Matrix3() },
+    uCatMVP: { value: new THREE.Matrix4() },
+    uWorldCamPos: { value: new THREE.Vector3() },
+    uWorldSunDir: { value: sunDir.clone() },
+    uWorldOrigin: { value: new THREE.Vector3() },
+    uTime: { value: 0 },
+    uTailLag: { value: 0 },
+    uFrame: { value: 0 },
+  };
 
-  const bodyMat = new THREE.MeshStandardMaterial({
-    color: 0xf4f7fb,
-    roughness: 0.35,
-    metalness: 0.15,
+  const mat = new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    side: THREE.BackSide, // Renders reliably even when camera is very close to the bounding box
+    depthTest: true,
+    depthWrite: true,
+    uniforms: catUniforms,
+    vertexShader: `
+      out vec3 vLocalPos;
+      void main() {
+        vLocalPos = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uLocalCamPos;
+      uniform mat3 uModelRot;
+      uniform mat4 uCatMVP;
+      uniform vec3 uWorldCamPos;
+      uniform vec3 uWorldSunDir;
+      uniform vec3 uWorldOrigin;
+      uniform float uTime;
+      uniform float uTailLag;
+      uniform int uFrame;
+      in vec3 vLocalPos;
+      out vec4 outColor;
+      ${bundledCatGlsl}
+      void main() {
+        vec3 localRd = normalize(vLocalPos - uLocalCamPos);
+        CatHit res = evalFlyingCat(
+          uLocalCamPos,
+          localRd,
+          uModelRot,
+          uWorldCamPos,
+          uWorldSunDir,
+          uWorldOrigin,
+          uTime,
+          uTailLag,
+          gl_FragCoord.xy,
+          uFrame
+        );
+        if (!res.hit) discard;
+        vec4 clipPos = uCatMVP * vec4(res.localPos, 1.0);
+        gl_FragDepth = clamp((clipPos.z / clipPos.w) * 0.5 + 0.5, 0.0, 1.0);
+        outColor = vec4(res.color, 1.0);
+      }
+    `,
   });
-  const accentMat = new THREE.MeshStandardMaterial({
-    color: 0xff5a2c,
-    roughness: 0.38,
-    metalness: 0.1,
-  });
-  const canopyMat = new THREE.MeshStandardMaterial({
-    color: 0x192838,
-    roughness: 0.12,
-    metalness: 0.65,
-  });
 
-  // Slender glider fuselage (nose at -Z, tail at +Z)
-  const nose = new THREE.Mesh(new THREE.ConeGeometry(0.58, 3.6, 8), bodyMat);
-  nose.rotation.x = -Math.PI / 2;
-  nose.position.z = -2.0;
-  root.add(nose);
+  // Match CAT_BOX_CENTER (0, 0.12, 0.52) and CAT_BOX_HALF (1.25, 1.05, 3.95) in shaders/src/cat.glsl
+  const boxGeom = new THREE.BoxGeometry(2.5, 2.1, 7.9);
+  boxGeom.translate(0, 0.12, 0.52);
 
-  const mid = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.34, 4.4, 8), bodyMat);
-  mid.rotation.x = Math.PI / 2;
-  mid.position.z = 2.0;
-  root.add(mid);
-
-  // Canopy bubble
-  const canopy = new THREE.Mesh(new THREE.SphereGeometry(0.46, 12, 8), canopyMat);
-  canopy.scale.set(0.85, 0.72, 1.9);
-  canopy.position.set(0, 0.38, -0.75);
-  root.add(canopy);
-
-  // Swept glider main wings
-  const wingShape = new THREE.Shape();
-  wingShape.moveTo(0, -1.0);
-  wingShape.lineTo(5.8, 0.55);
-  wingShape.lineTo(5.8, 1.15);
-  wingShape.lineTo(0, 0.75);
-  wingShape.closePath();
-
-  const extrudeCfg = { depth: 0.14, bevelEnabled: false };
-  const rightWingGeom = new THREE.ExtrudeGeometry(wingShape, extrudeCfg);
-  rightWingGeom.rotateX(Math.PI / 2);
-
-  const rightWing = new THREE.Mesh(rightWingGeom, bodyMat);
-  rightWing.position.set(0, 0.1, -0.2);
-  root.add(rightWing);
-
-  const leftWing = rightWing.clone();
-  leftWing.scale.x = -1;
-  root.add(leftWing);
-
-  // High-visibility orange wingtips
-  const tipGeom = new THREE.BoxGeometry(0.95, 0.16, 0.62);
-  const rightTip = new THREE.Mesh(tipGeom, accentMat);
-  rightTip.position.set(5.4, 0.08, 0.66);
-  root.add(rightTip);
-  const leftTip = rightTip.clone();
-  leftTip.position.x = -5.4;
-  root.add(leftTip);
-
-  // V-tail stabilizers
-  const tailFinGeom = new THREE.BoxGeometry(1.75, 0.1, 0.85);
-  const tailRight = new THREE.Mesh(tailFinGeom, accentMat);
-  tailRight.position.set(0.68, 0.52, 3.85);
-  tailRight.rotation.z = 0.52;
-  root.add(tailRight);
-
-  const tailLeft = new THREE.Mesh(tailFinGeom, accentMat);
-  tailLeft.position.set(-0.68, 0.52, 3.85);
-  tailLeft.rotation.z = -0.52;
-  root.add(tailLeft);
-
-  return root;
+  const mesh = new THREE.Mesh(boxGeom, mat);
+  mesh.scale.setScalar(CONFIG.CAT_SCALE);
+  mesh.renderOrder = 1; // After opaque terrain (0), before volumetric cloud ceiling (2)
+  mesh.frustumCulled = false;
+  return mesh;
 }
 
 let finishRingGroup = null;
@@ -602,6 +599,12 @@ let pitch = 0;
 let yawVel = 0;
 let pitchVel = 0;
 let bankAngle = 0;
+let tailLag = 0;
+let sideInspectMode = new URLSearchParams(window.location.search).get("cam") === "side";
+
+const invCatMatrix = new THREE.Matrix4();
+const catRotMatrix = new THREE.Matrix4();
+const catModelView = new THREE.Matrix4();
 
 let showHeightDebug = false;
 let showMapDebug = false;
@@ -648,6 +651,7 @@ function resetRun() {
   yawVel = 0;
   pitchVel = 0;
   bankAngle = 0;
+  tailLag = 0;
   elapsedRunTime = 0;
   gameState = "playing";
 
@@ -889,6 +893,8 @@ window.addEventListener("keydown", (e) => {
     debugMapPanel.classList.toggle("visible", showMapDebug);
     debugHeightPanel.classList.toggle("visible", showHeightDebug);
     if (showMapDebug) renderMapDebugCanvas();
+  } else if (code === "KeyC") {
+    sideInspectMode = !sideInspectMode;
   }
 });
 
@@ -951,6 +957,11 @@ function animate(now) {
     const targetBank = clamp((yawVel / Math.max(CONFIG.TURN_RATE, 0.01)) * CONFIG.MAX_BANK, -CONFIG.MAX_BANK, CONFIG.MAX_BANK);
     bankAngle += (targetBank - bankAngle) * bankAlpha;
 
+    // Tail lags slightly behind turn inertia (sweeps outward opposite the turn)
+    const tailAlpha = 1 - Math.exp(-CONFIG.TAIL_LAG_SMOOTHING * dt);
+    const targetTailLag = clamp((yawVel / Math.max(CONFIG.TURN_RATE, 0.01)) * 0.9, -1.0, 1.0);
+    tailLag += (targetTailLag - tailLag) * tailAlpha;
+
     // Constant-speed forward vector
     const cosPitch = Math.cos(pitch);
     const fx = -Math.sin(yaw) * cosPitch;
@@ -990,36 +1001,55 @@ function animate(now) {
       showStatus("crashed", "CLOUD CEILING");
     }
 
-    // Chase camera (smoothed, always clamped above terrain)
-    const camSmooth = 1 - Math.exp(-CONFIG.CAMERA_SMOOTHING * dt);
-    const desiredCamX = craftPos.x - fx * CONFIG.CAMERA_DISTANCE;
-    const desiredCamY = craftPos.y - fy * (CONFIG.CAMERA_DISTANCE * 0.45) + CONFIG.CAMERA_HEIGHT;
-    const desiredCamZ = craftPos.z - fz * CONFIG.CAMERA_DISTANCE;
+    if (sideInspectMode) {
+      // Close side-profile view perpendicular to the cat's heading for silhouette & fur inspection
+      const rx = Math.cos(yaw);
+      const rz = -Math.sin(yaw);
+      const sideDist = 11.2;
+      camPos.set(
+        craftPos.x + rx * sideDist - fx * 1.4,
+        craftPos.y + 1.5,
+        craftPos.z + rz * sideDist - fz * 1.4
+      );
+      const camTerrainH = sampleMaxTerrainFootprint(camPos.x, camPos.z, 3.5);
+      if (camPos.y < camTerrainH + CONFIG.CAMERA_TERRAIN_MARGIN) {
+        camPos.y = camTerrainH + CONFIG.CAMERA_TERRAIN_MARGIN;
+      }
+      camLookTarget.set(craftPos.x + fx * 0.4, craftPos.y + 0.25, craftPos.z + fz * 0.4);
+      camera.position.copy(camPos);
+      camera.lookAt(camLookTarget);
+    } else {
+      // Chase camera (smoothed, always clamped above terrain)
+      const camSmooth = 1 - Math.exp(-CONFIG.CAMERA_SMOOTHING * dt);
+      const desiredCamX = craftPos.x - fx * CONFIG.CAMERA_DISTANCE;
+      const desiredCamY = craftPos.y - fy * (CONFIG.CAMERA_DISTANCE * 0.45) + CONFIG.CAMERA_HEIGHT;
+      const desiredCamZ = craftPos.z - fz * CONFIG.CAMERA_DISTANCE;
 
-    camPos.x += (desiredCamX - camPos.x) * camSmooth;
-    camPos.y += (desiredCamY - camPos.y) * camSmooth;
-    camPos.z += (desiredCamZ - camPos.z) * camSmooth;
+      camPos.x += (desiredCamX - camPos.x) * camSmooth;
+      camPos.y += (desiredCamY - camPos.y) * camSmooth;
+      camPos.z += (desiredCamZ - camPos.z) * camSmooth;
 
-    // Hard terrain clamp so camera NEVER goes inside a mountain
-    const camTerrainH = sampleMaxTerrainFootprint(camPos.x, camPos.z, 4.5);
-    const minCamY = camTerrainH + CONFIG.CAMERA_TERRAIN_MARGIN;
-    if (camPos.y < minCamY) {
-      camPos.y = minCamY;
+      // Hard terrain clamp so camera NEVER goes inside a mountain
+      const camTerrainH = sampleMaxTerrainFootprint(camPos.x, camPos.z, 4.5);
+      const minCamY = camTerrainH + CONFIG.CAMERA_TERRAIN_MARGIN;
+      if (camPos.y < minCamY) {
+        camPos.y = minCamY;
+      }
+      // Keep camera just under the cloud deck during normal flight
+      if (camPos.y > cloudCeilingY - 2.0) {
+        camPos.y = cloudCeilingY - 2.0;
+      }
+
+      const desiredLookX = craftPos.x + fx * CONFIG.CAMERA_LOOK_AHEAD;
+      const desiredLookY = craftPos.y + fy * (CONFIG.CAMERA_LOOK_AHEAD * 0.5) + 1.5;
+      const desiredLookZ = craftPos.z + fz * CONFIG.CAMERA_LOOK_AHEAD;
+      camLookTarget.x += (desiredLookX - camLookTarget.x) * camSmooth;
+      camLookTarget.y += (desiredLookY - camLookTarget.y) * camSmooth;
+      camLookTarget.z += (desiredLookZ - camLookTarget.z) * camSmooth;
+
+      camera.position.copy(camPos);
+      camera.lookAt(camLookTarget);
     }
-    // Keep camera just under the cloud deck during normal flight
-    if (camPos.y > cloudCeilingY - 2.0) {
-      camPos.y = cloudCeilingY - 2.0;
-    }
-
-    const desiredLookX = craftPos.x + fx * CONFIG.CAMERA_LOOK_AHEAD;
-    const desiredLookY = craftPos.y + fy * (CONFIG.CAMERA_LOOK_AHEAD * 0.5) + 1.5;
-    const desiredLookZ = craftPos.z + fz * CONFIG.CAMERA_LOOK_AHEAD;
-    camLookTarget.x += (desiredLookX - camLookTarget.x) * camSmooth;
-    camLookTarget.y += (desiredLookY - camLookTarget.y) * camSmooth;
-    camLookTarget.z += (desiredLookZ - camLookTarget.z) * camSmooth;
-
-    camera.position.copy(camPos);
-    camera.lookAt(camLookTarget);
   }
 
   // Keep sky dome & cloud plane centered on camera X/Z so horizon stays seamless
@@ -1049,6 +1079,21 @@ function animate(now) {
   if (terrainUniforms) {
     terrainUniforms.uCamPos.value.copy(camera.position);
     terrainUniforms.uFrame.value = frameCount;
+  }
+  if (catUniforms && aircraft) {
+    camera.updateMatrixWorld();
+    aircraft.updateMatrixWorld();
+    invCatMatrix.copy(aircraft.matrixWorld).invert();
+    catUniforms.uLocalCamPos.value.copy(camera.position).applyMatrix4(invCatMatrix);
+    catRotMatrix.makeRotationFromQuaternion(aircraft.quaternion);
+    catUniforms.uModelRot.value.setFromMatrix4(catRotMatrix);
+    catModelView.multiplyMatrices(camera.matrixWorldInverse, aircraft.matrixWorld);
+    catUniforms.uCatMVP.value.multiplyMatrices(camera.projectionMatrix, catModelView);
+    catUniforms.uWorldCamPos.value.copy(camera.position);
+    catUniforms.uWorldOrigin.value.copy(aircraft.position);
+    catUniforms.uTime.value = totalTime;
+    catUniforms.uTailLag.value = tailLag;
+    catUniforms.uFrame.value = frameCount;
   }
 
   if (showMapDebug && gameState !== "loading") {
@@ -1089,6 +1134,7 @@ async function init() {
       skyShaderSrc,
       cloudsShaderSrc,
       terrainShaderSrc,
+      catShaderSrc,
       ,
       colorTex,
       normalTex,
@@ -1104,6 +1150,10 @@ async function init() {
       }),
       fetch("./shaders/terrain.glsl").then((r) => {
         if (!r.ok) throw new Error("Failed to load ./shaders/terrain.glsl");
+        return r.text();
+      }),
+      fetch("./shaders/cat.glsl").then((r) => {
+        if (!r.ok) throw new Error("Failed to load ./shaders/cat.glsl");
         return r.text();
       }),
       loadHeightfieldR16(`${CONFIG.TERRAIN_DIR}/height.r16`),
@@ -1148,8 +1198,8 @@ async function init() {
     cloudPlane.frustumCulled = false;
     scene.add(cloudPlane);
 
-    // 4. Aircraft & Finish Ring
-    aircraft = createAircraftMesh();
+    // 4. Flying Cat (SDF raymarch) & Finish Ring
+    aircraft = createFlyingCatMesh(catShaderSrc);
     scene.add(aircraft);
 
     finishRingGroup = createFinishRing();
