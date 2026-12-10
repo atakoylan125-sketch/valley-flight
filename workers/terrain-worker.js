@@ -156,11 +156,158 @@ class MinHeap {
   }
 }
 
+function sampleHeightWorldWorker(heightU16, gridSize, worldSize, heightScale, x, z) {
+  const u = Math.max(0, Math.min(1, x / worldSize + 0.5));
+  const v = Math.max(0, Math.min(1, z / worldSize + 0.5));
+  const gx = u * (gridSize - 1);
+  const gy = v * (gridSize - 1);
+  const x0 = Math.floor(gx);
+  const y0 = Math.floor(gy);
+  const x1 = Math.min(x0 + 1, gridSize - 1);
+  const y1 = Math.min(y0 + 1, gridSize - 1);
+  const tx = gx - x0;
+  const ty = gy - y0;
+  const r0 = y0 * gridSize;
+  const r1 = y1 * gridSize;
+  const h0 = heightU16[r0 + x0] + (heightU16[r0 + x1] - heightU16[r0 + x0]) * tx;
+  const h1 = heightU16[r1 + x0] + (heightU16[r1 + x1] - heightU16[r1 + x0]) * tx;
+  return ((h0 + (h1 - h0) * ty) / 65535) * heightScale;
+}
+
+function sampleFootprintMaxWorker(heightU16, gridSize, worldSize, heightScale, x, z, radius) {
+  let hi = sampleHeightWorldWorker(heightU16, gridSize, worldSize, heightScale, x, z);
+  const offsets = [
+    [radius, 0], [-radius, 0], [0, radius], [0, -radius],
+    [radius * 0.7, radius * 0.7], [-radius * 0.7, radius * 0.7],
+    [radius * 0.7, -radius * 0.7], [-radius * 0.7, -radius * 0.7],
+  ];
+  for (let i = 0; i < offsets.length; i++) {
+    const h = sampleHeightWorldWorker(heightU16, gridSize, worldSize, heightScale, x + offsets[i][0], z + offsets[i][1]);
+    if (h > hi) hi = h;
+  }
+  return hi;
+}
+
 /**
- * Discovers the longest dramatic low valley crossing the terrain heightfield.
- * Rewards low passes flanked by high mountain ridges and avoids flat open ocean.
+ * Generates evenly spaced holographic checkpoint rings along the discovered valley centerline.
+ * Adds gentle sideways & vertical rhythm while guaranteeing every ring clears terrain & clouds.
  */
-function findBestValleyRoute(heightU16, gridSize, heightScale) {
+function generateCheckpointRings(smoothPts, heightU16, gridSize, worldSize, heightScale, maxTerrainH, cloudCeilingRatio, ringCount = 12) {
+  // Compute cumulative arc length in world units
+  const cumLen = new Float32Array(smoothPts.length);
+  cumLen[0] = 0;
+  for (let i = 1; i < smoothPts.length; i++) {
+    const dx = (smoothPts[i].u - smoothPts[i - 1].u) * worldSize;
+    const dz = (smoothPts[i].v - smoothPts[i - 1].v) * worldSize;
+    cumLen[i] = cumLen[i - 1] + Math.hypot(dx, dz);
+  }
+  const totalLen = Math.max(cumLen[smoothPts.length - 1], 1);
+
+  function pointAtDist(dTarget) {
+    const d = Math.max(0, Math.min(totalLen, dTarget));
+    let lo = 0;
+    let hi = smoothPts.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cumLen[mid] <= d) lo = mid;
+      else hi = mid;
+    }
+    const segLen = Math.max(cumLen[hi] - cumLen[lo], 1e-5);
+    const t = (d - cumLen[lo]) / segLen;
+    const u = smoothPts[lo].u + (smoothPts[hi].u - smoothPts[lo].u) * t;
+    const v = smoothPts[lo].v + (smoothPts[hi].v - smoothPts[lo].v) * t;
+    return { u, v, x: (u - 0.5) * worldSize, z: (v - 0.5) * worldSize };
+  }
+
+  let ceilingRatio = cloudCeilingRatio;
+  let ceilingY = maxTerrainH * ceilingRatio;
+  const rings = [];
+
+  // Place ring 0 at ~10% along the valley so it sits invitingly straight ahead on takeoff,
+  // evenly spacing all ringCount rings up to 100% (the finish ring).
+  const startFrac = 0.10;
+  for (let i = 0; i < ringCount; i++) {
+    const frac = startFrac + (1.0 - startFrac) * (i / Math.max(1, ringCount - 1));
+    const dAlong = frac * totalLen;
+    const isFinish = i === ringCount - 1;
+    const radius = isFinish ? 48 : 42;
+
+    const pCur = pointAtDist(dAlong);
+    const pBack = pointAtDist(dAlong - 48);
+    const pFwd = pointAtDist(dAlong + 48);
+    let tx = pFwd.x - pBack.x;
+    let tz = pFwd.z - pBack.z;
+    const tLen = Math.hypot(tx, tz) || 1;
+    tx /= tLen;
+    tz /= tLen;
+
+    // Perpendicular right vector in XZ plane
+    const rx = -tz;
+    const rz = tx;
+
+    // Subtle sideways rhythm inside the valley (first & last rings stay centered)
+    let wx = pCur.x;
+    let wz = pCur.z;
+    if (i > 0 && !isFinish) {
+      const baseGround = sampleHeightWorldWorker(heightU16, gridSize, worldSize, heightScale, pCur.x, pCur.z);
+      const targetLat = Math.sin(i * 1.48 + 0.45) * 34;
+      for (const scale of [1.0, 0.65, 0.35, 0.0]) {
+        const candX = pCur.x + rx * targetLat * scale;
+        const candZ = pCur.z + rz * targetLat * scale;
+        const candFoot = sampleFootprintMaxWorker(heightU16, gridSize, worldSize, heightScale, candX, candZ, radius * 0.78);
+        if (candFoot <= baseGround + 26 || scale === 0) {
+          wx = candX;
+          wz = candZ;
+          break;
+        }
+      }
+    }
+
+    const footMaxGround = sampleFootprintMaxWorker(heightU16, gridSize, worldSize, heightScale, wx, wz, radius * 0.82);
+    const minCenterY = footMaxGround + radius + 12;
+
+    // Guarantee cloud ceiling clears every ring with comfortable headroom
+    const neededCeilingY = minCenterY + radius + 16;
+    if (neededCeilingY > ceilingY && maxTerrainH > 1) {
+      ceilingRatio = Math.min(0.97, Number((neededCeilingY / maxTerrainH).toFixed(2)));
+      ceilingY = maxTerrainH * ceilingRatio;
+    }
+
+    const maxCenterY = Math.max(minCenterY, ceilingY - radius - 16);
+    const availHeadroom = Math.max(0, maxCenterY - minCenterY);
+
+    // Gentle rhythmic vertical wave (higher/lower within valley headroom)
+    const wave = 0.5 + 0.5 * Math.sin(i * 1.62 + 0.3);
+    const rhythmLift = isFinish ? Math.min(22, availHeadroom * 0.25) : Math.min(10 + wave * 38, availHeadroom * 0.45);
+    const wy = Math.min(maxCenterY, minCenterY + rhythmLift);
+
+    // Three.js ring plane faces +Z/-Z; yawRad aligns its normal along local tangent (tx, tz)
+    const yawRad = Math.atan2(-tx, -tz);
+
+    rings.push({
+      index: i,
+      u: Number((wx / worldSize + 0.5).toFixed(4)),
+      v: Number((wz / worldSize + 0.5).toFixed(4)),
+      x: wx,
+      y: wy,
+      z: wz,
+      radius,
+      yawRad,
+      forwardX: tx,
+      forwardZ: tz,
+      hueT: isFinish ? 0.14 : (i / Math.max(1, ringCount - 1)) * 0.82,
+      isFinish,
+    });
+  }
+
+  return { rings, cloudCeilingRatio: ceilingRatio };
+}
+
+/**
+ * Discovers the longest dramatic low valley crossing the terrain heightfield
+ * and generates evenly spaced rhythmic checkpoint rings along the path.
+ */
+function findBestValleyRoute(heightU16, gridSize, worldSize, heightScale, ringCount = 12) {
   let maxU16 = 1;
   for (let i = 0; i < heightU16.length; i++) {
     if (heightU16[i] > maxU16) maxU16 = heightU16[i];
@@ -421,20 +568,55 @@ function findBestValleyRoute(heightU16, gridSize, heightScale) {
     cloudCeilingRatio = Math.min(0.96, Number(minRequiredRatio.toFixed(2)));
   }
 
+  // Generate 10–14 evenly spaced holographic checkpoint rings along the valley path (last = finish)
+  const ringBuild = generateCheckpointRings(
+    smoothPts,
+    heightU16,
+    gridSize,
+    worldSize,
+    heightScale,
+    maxTerrainH,
+    cloudCeilingRatio,
+    ringCount
+  );
+  cloudCeilingRatio = ringBuild.cloudCeilingRatio;
+  const rings = ringBuild.rings;
+  const lastRing = rings[rings.length - 1];
+  const firstRing = rings[0];
+
+  // Aim takeoff directly toward Ring #1 at a smooth cruising altitude
+  const startW_x = (startPt.u - 0.5) * worldSize;
+  const startW_z = (startPt.v - 0.5) * worldSize;
+  const startHeading = firstRing
+    ? Math.atan2(-(firstRing.x - startW_x), -(firstRing.z - startW_z))
+    : headingRad;
+  const targetStartAlt = firstRing
+    ? Math.max(altitudeOffset, firstRing.y - startGroundH)
+    : altitudeOffset;
+
   return {
     startPos: {
       u: Number(startPt.u.toFixed(4)),
       v: Number(startPt.v.toFixed(4)),
-      altitudeOffset: Math.round(altitudeOffset),
-      headingRad,
+      altitudeOffset: Math.round(Math.min(targetStartAlt, maxTerrainH * cloudCeilingRatio - startGroundH - 28)),
+      headingRad: startHeading,
     },
-    finishPos: {
-      u: Number(finishPt.u.toFixed(4)),
-      v: Number(finishPt.v.toFixed(4)),
-      altitudeOffset: 56,
-      radius: 48,
-      yawRad: finishYawRad,
-    },
+    finishPos: lastRing
+      ? {
+          u: lastRing.u,
+          v: lastRing.v,
+          altitudeOffset: Math.round(Math.max(40, lastRing.y - sampleHeightWorldWorker(heightU16, gridSize, worldSize, heightScale, lastRing.x, lastRing.z))),
+          radius: lastRing.radius,
+          yawRad: lastRing.yawRad,
+        }
+      : {
+          u: Number(finishPt.u.toFixed(4)),
+          v: Number(finishPt.v.toFixed(4)),
+          altitudeOffset: 56,
+          radius: 48,
+          yawRad: finishYawRad,
+        },
+    rings,
     waypoints,
     maxElev: best.maxElev,
     avgElev: best.avgElev,
@@ -446,6 +628,26 @@ function findBestValleyRoute(heightU16, gridSize, heightScale) {
 
 self.onmessage = (e) => {
   const msg = e.data;
+  if (msg.type === "findValley") {
+    try {
+      const heightU16 = new Uint16Array(msg.buffer);
+      const route = findBestValleyRoute(
+        heightU16,
+        msg.gridSize,
+        msg.worldSize || 2400,
+        msg.heightScale,
+        msg.ringCount || 12
+      );
+      self.postMessage({ type: "valleyDone", requestId: msg.requestId, route });
+    } catch (err) {
+      self.postMessage({
+        type: "error",
+        requestId: msg.requestId,
+        message: String(err?.message || err),
+      });
+    }
+    return;
+  }
   if (msg.type !== "processZip") return;
 
   try {
@@ -543,7 +745,7 @@ self.onmessage = (e) => {
     const heightScale = worldSize * (reliefM / worldM);
 
     postProgress(0.82, "Finding the longest low valley…");
-    const route = findBestValleyRoute(heightU16, gridSize, heightScale);
+    const route = findBestValleyRoute(heightU16, gridSize, worldSize, heightScale, msg.ringCount || 12);
 
     // Copy into tightly-sized standalone Uint8Arrays so we never transfer the full 100 MB zip buffer
     // or hit duplicate ArrayBuffer transfer errors on STORED (level 0) zip entries.

@@ -34,6 +34,7 @@ const CONFIG = {
   CLOUD_CEILING_RATIO: 0.85,
   CLOUD_THICKNESS: 135,
   COLLISION_MARGIN: 3.0,
+  CHECKPOINT_COUNT: 12,          // 10–14 holographic rings along the valley route (last = finish)
 
   // Flying cat SDF scale & motion
   CAT_SCALE: 1.55,
@@ -65,6 +66,8 @@ const progressFill = document.getElementById("progress-bar-fill");
 const progressCaption = document.getElementById("progress-caption");
 const topChrome = document.getElementById("top-chrome");
 const hudTimer = document.getElementById("hud-timer");
+const hudClock = document.getElementById("hud-clock");
+const hudRings = document.getElementById("hud-rings");
 
 const titleScreen = document.getElementById("title-screen");
 const playDemoBtn = document.getElementById("play-demo-btn");
@@ -138,26 +141,40 @@ function showDropError(msg) {
   dropError.classList.toggle("visible", Boolean(msg));
 }
 
-function readBestTime(terrainKey) {
+function readBestResult(terrainKey) {
   try {
-    const raw = window.localStorage.getItem(`valley_flight_best::${terrainKey}`);
-    if (raw === null) return null;
-    const val = Number(raw);
-    return Number.isFinite(val) && val > 0 ? val : null;
+    const raw = window.localStorage.getItem(`valley_flight_best_v2::${terrainKey}`);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (
+      typeof obj?.rings === "number" &&
+      typeof obj?.total === "number" &&
+      typeof obj?.time === "number" &&
+      Number.isFinite(obj.time)
+    ) {
+      return obj;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-function saveBestTime(terrainKey, seconds) {
-  const prev = readBestTime(terrainKey);
-  if (prev === null || seconds < prev) {
+function saveBestResult(terrainKey, rings, total, seconds) {
+  const prev = readBestResult(terrainKey);
+  const isBetter =
+    !prev ||
+    rings > prev.rings ||
+    (rings === prev.rings && seconds < prev.time);
+
+  if (isBetter) {
+    const record = { rings, total, time: Number(seconds.toFixed(2)) };
     try {
-      window.localStorage.setItem(`valley_flight_best::${terrainKey}`, seconds.toFixed(2));
+      window.localStorage.setItem(`valley_flight_best_v2::${terrainKey}`, JSON.stringify(record));
     } catch {
       // Storage blocked (private browsing / quota) — ignore gracefully
     }
-    return { best: seconds, isNewBest: true };
+    return { best: record, isNewBest: true };
   }
   return { best: prev, isNewBest: false };
 }
@@ -332,6 +349,7 @@ let terrainUniforms = null;
 let catUniforms = null;
 
 let terrainShaderSrcCached = "";
+let ringShaderSrcCached = "";
 let terrainMesh = null;
 let activeColorTex = null;
 let activeNormalTex = null;
@@ -558,7 +576,6 @@ function mountTerrain(colorTex, normalTex) {
   if (cloudPlane) {
     cloudPlane.position.y = cloudCeilingY;
   }
-  positionFinishRing();
   renderHeightDebugCanvas();
 }
 
@@ -636,64 +653,436 @@ function createFlyingCatMesh(bundledCatGlsl) {
   return mesh;
 }
 
-let finishRingGroup = null;
+// ============================================================================
+// HOLOGRAPHIC CHECKPOINT RINGS & LIGHT PARTICLE BURSTS
+// ============================================================================
+let checkpointRings = []; // Array of runtime ring objects along the valley route
+let ringsRoot = new THREE.Group();
+scene.add(ringsRoot);
 let finishCenter = new THREE.Vector3();
 
-function createFinishRing() {
-  const group = new THREE.Group();
-  const radius = CONFIG.FINISH_POS.radius;
+let nextRingIndex = 0;
+let ringsPassed = 0;
 
-  const outerRing = new THREE.Mesh(
-    new THREE.TorusGeometry(radius, 2.2, 16, 64),
-    new THREE.MeshStandardMaterial({
-      color: 0xffd15c,
-      emissive: 0xff9b1a,
-      emissiveIntensity: 1.35,
-      roughness: 0.25,
-      metalness: 0.4,
-    })
-  );
-  group.add(outerRing);
-
-  const innerRing = new THREE.Mesh(
-    new THREE.TorusGeometry(radius * 0.88, 0.75, 12, 48),
-    new THREE.MeshBasicMaterial({
-      color: 0xfff5d6,
-      transparent: true,
-      opacity: 0.85,
-    })
-  );
-  group.add(innerRing);
-
-  const portal = new THREE.Mesh(
-    new THREE.CircleGeometry(radius * 0.88, 48),
-    new THREE.MeshBasicMaterial({
-      color: 0xffcf56,
-      transparent: true,
-      opacity: 0.14,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    })
-  );
-  group.add(portal);
-
-  finishRingGroup = group;
-  positionFinishRing();
-  return group;
+// Soft radial glow sprite texture for pass-through light particles
+function createParticleSpriteTexture() {
+  const c = document.createElement("canvas");
+  c.width = 64;
+  c.height = 64;
+  const ctx = c.getContext("2d");
+  const grad = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, "rgba(255, 255, 255, 1)");
+  grad.addColorStop(0.28, "rgba(255, 250, 230, 0.85)");
+  grad.addColorStop(0.65, "rgba(255, 240, 200, 0.25)");
+  grad.addColorStop(1, "rgba(255, 240, 200, 0)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
 }
 
-function positionFinishRing() {
-  if (!finishRingGroup || !heightData) return;
-  const radius = CONFIG.FINISH_POS.radius;
-  const world = uvToWorld(CONFIG.FINISH_POS.u, CONFIG.FINISH_POS.v);
-  const groundY = sampleHeightWorld(world.x, world.z);
-  const centerY = Math.min(
-    groundY + CONFIG.FINISH_POS.altitudeOffset,
-    cloudCeilingY - radius * 0.65
-  );
-  finishCenter.set(world.x, centerY, world.z);
-  finishRingGroup.position.copy(finishCenter);
-  finishRingGroup.rotation.y = CONFIG.FINISH_POS.yawRad || 0;
+const particleSpriteTex = createParticleSpriteTexture();
+const activeParticleBursts = [];
+
+// Matches cosinePalette in shaders/src/ring.glsl for matching 3D rim tint & particle sparks
+function holoRingColor(hueT, isFinish) {
+  if (isFinish) return new THREE.Color(1.0, 0.86, 0.42);
+  const t = hueT * Math.PI * 2;
+  const r = clamp(0.55 + 0.42 * Math.cos(t + 0.0), 0, 1);
+  const g = clamp(0.56 + 0.40 * Math.cos(t + 2.073), 0, 1);
+  const b = clamp(0.62 + 0.36 * Math.cos(t + 4.210), 0, 1);
+  return new THREE.Color(r, g, b);
+}
+
+function spawnRingBurst(ring) {
+  const count = 46;
+  const positions = new Float32Array(count * 3);
+  const velocities = new Float32Array(count * 3);
+  const colors = new Float32Array(count * 3);
+
+  const baseCol = holoRingColor(ring.hueT, ring.isFinish);
+  const sparkWhite = new THREE.Color(1.0, 0.97, 0.88);
+  const rx = -ring.forwardZ;
+  const rz = ring.forwardX;
+
+  for (let i = 0; i < count; i++) {
+    const ang = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.2;
+    const rad = ring.radius * (0.86 + Math.random() * 0.18);
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+
+    const ox = rx * ca * rad;
+    const oy = sa * rad;
+    const oz = rz * ca * rad;
+
+    const p3 = i * 3;
+    positions[p3] = ring.x + ox;
+    positions[p3 + 1] = ring.y + oy;
+    positions[p3 + 2] = ring.z + oz;
+
+    const speedOut = 32 + Math.random() * 48;
+    const speedFwd = 18 + Math.random() * 26;
+    velocities[p3] = rx * ca * speedOut + ring.forwardX * speedFwd;
+    velocities[p3 + 1] = sa * speedOut + (Math.random() - 0.35) * 14;
+    velocities[p3 + 2] = rz * ca * speedOut + ring.forwardZ * speedFwd;
+
+    const c = baseCol.clone().lerp(sparkWhite, 0.35 + Math.random() * 0.55);
+    colors[p3] = c.r;
+    colors[p3 + 1] = c.g;
+    colors[p3 + 2] = c.b;
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geom.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+
+  const mat = new THREE.PointsMaterial({
+    size: 8.5,
+    map: particleSpriteTex,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.95,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    sizeAttenuation: true,
+  });
+
+  const points = new THREE.Points(geom, mat);
+  points.renderOrder = 4;
+  scene.add(points);
+
+  activeParticleBursts.push({
+    points,
+    geom,
+    mat,
+    velocities,
+    age: 0,
+    duration: 0.9,
+  });
+}
+
+function clearParticleBursts() {
+  for (const b of activeParticleBursts) {
+    scene.remove(b.points);
+    b.geom.dispose();
+    b.mat.dispose();
+  }
+  activeParticleBursts.length = 0;
+}
+
+function updateParticleBursts(dt) {
+  for (let i = activeParticleBursts.length - 1; i >= 0; i--) {
+    const b = activeParticleBursts[i];
+    b.age += dt;
+    if (b.age >= b.duration) {
+      scene.remove(b.points);
+      b.geom.dispose();
+      b.mat.dispose();
+      activeParticleBursts.splice(i, 1);
+      continue;
+    }
+    const drag = Math.exp(-2.6 * dt);
+    const posAttr = b.geom.attributes.position;
+    const arr = posAttr.array;
+    const vel = b.velocities;
+    for (let k = 0; k < arr.length; k++) {
+      arr[k] += vel[k] * dt;
+      vel[k] *= drag;
+    }
+    posAttr.needsUpdate = true;
+    const t = b.age / b.duration;
+    b.mat.opacity = (1 - t) * (1 - t) * 0.95;
+    b.mat.size = 8.5 * (1 + t * 0.55);
+  }
+}
+
+function createHologramRingMaterial(ringData) {
+  const uniforms = {
+    uCamPos: { value: new THREE.Vector3() },
+    uHueT: { value: ringData.hueT },
+    uIsFinish: { value: ringData.isFinish ? 1.0 : 0.0 },
+    uEmphasis: { value: 0.2 },
+    uMissed: { value: 0.0 },
+    uPassFlash: { value: 0.0 },
+    uFadeOut: { value: 1.0 },
+    uTime: { value: 0 },
+    uFrame: { value: 0 },
+  };
+
+  const mat = new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    side: THREE.DoubleSide,
+    uniforms,
+    vertexShader: `
+      out vec2 vUv;
+      out vec3 vWorldPos;
+      out vec3 vWorldNormal;
+      void main() {
+        vUv = uv;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uCamPos;
+      uniform float uHueT;
+      uniform float uIsFinish;
+      uniform float uEmphasis;
+      uniform float uMissed;
+      uniform float uPassFlash;
+      uniform float uFadeOut;
+      uniform float uTime;
+      uniform int uFrame;
+      in vec2 vUv;
+      in vec3 vWorldPos;
+      in vec3 vWorldNormal;
+      out vec4 outColor;
+      ${ringShaderSrcCached}
+      void main() {
+        vec3 viewDir = normalize(uCamPos - vWorldPos);
+        vec4 col = evalCheckpointRing(
+          vUv,
+          vWorldNormal,
+          viewDir,
+          uHueT,
+          uIsFinish,
+          uEmphasis,
+          uMissed,
+          uPassFlash,
+          uFadeOut,
+          uTime,
+          gl_FragCoord.xy,
+          uFrame
+        );
+        if (col.a < 0.004) discard;
+        outColor = col;
+      }
+    `,
+  });
+
+  return { mat, uniforms };
+}
+
+function disposeCheckpointRings() {
+  for (const r of checkpointRings) {
+    r.discMesh.geometry.dispose();
+    r.discMat.dispose();
+    r.rimMesh.geometry.dispose();
+    r.rimMat.dispose();
+    ringsRoot.remove(r.group);
+  }
+  checkpointRings = [];
+}
+
+function mountCheckpointRings(ringDefs) {
+  disposeCheckpointRings();
+  clearParticleBursts();
+
+  if (!ringDefs || ringDefs.length === 0) return;
+
+  for (let i = 0; i < ringDefs.length; i++) {
+    const d = ringDefs[i];
+    const group = new THREE.Group();
+    group.position.set(d.x, d.y, d.z);
+    group.rotation.y = d.yawRad;
+
+    // Holographic disc + glowing shader rim (r = 0.90 on plane matches radius)
+    const discSize = d.radius * 2.24;
+    const { mat: discMat, uniforms } = createHologramRingMaterial(d);
+    const discMesh = new THREE.Mesh(new THREE.PlaneGeometry(discSize, discSize, 1, 1), discMat);
+    discMesh.renderOrder = 3;
+    group.add(discMesh);
+
+    // Subtle 3D holographic rim halo so the ring stays legible even at grazing side angles
+    const rimColor = holoRingColor(d.hueT, d.isFinish);
+    const rimMat = new THREE.MeshBasicMaterial({
+      color: rimColor.clone(),
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const rimMesh = new THREE.Mesh(
+      new THREE.TorusGeometry(d.radius, d.isFinish ? 1.55 : 1.15, 10, 48),
+      rimMat
+    );
+    rimMesh.renderOrder = 3;
+    group.add(rimMesh);
+
+    ringsRoot.add(group);
+
+    checkpointRings.push({
+      ...d,
+      group,
+      discMesh,
+      discMat,
+      uniforms,
+      rimMesh,
+      rimMat,
+      baseColor: rimColor,
+      missedColor: new THREE.Color(0x6d7580),
+      status: "upcoming", // "upcoming" | "passed" | "missed"
+      emphasisCur: i === 0 ? 1.0 : i === 1 ? 0.45 : 0.18,
+      missedCur: 0.0,
+      passFlash: 0.0,
+      fadeOut: 1.0,
+      passAge: 0.0,
+    });
+  }
+
+  const last = checkpointRings[checkpointRings.length - 1];
+  finishCenter.set(last.x, last.y, last.z);
+  updateHudRings();
+}
+
+function resetCheckpointRings() {
+  clearParticleBursts();
+  nextRingIndex = 0;
+  ringsPassed = 0;
+  for (let i = 0; i < checkpointRings.length; i++) {
+    const r = checkpointRings[i];
+    r.status = "upcoming";
+    r.emphasisCur = i === 0 ? 1.0 : i === 1 ? 0.44 : 0.18;
+    r.missedCur = 0.0;
+    r.passFlash = 0.0;
+    r.fadeOut = 1.0;
+    r.passAge = 0.0;
+    r.group.visible = true;
+    r.group.scale.setScalar(1.0);
+  }
+  updateHudRings();
+}
+
+function updateHudRings() {
+  hudRings.textContent = `${ringsPassed} / ${checkpointRings.length || CONFIG.CHECKPOINT_COUNT}`;
+}
+
+function updateCheckpointRingVisuals(dt) {
+  const lerpAlpha = 1 - Math.exp(-7.5 * dt);
+  for (let i = 0; i < checkpointRings.length; i++) {
+    const r = checkpointRings[i];
+
+    let targetEmph = 0.16;
+    if (r.status === "upcoming") {
+      if (i === nextRingIndex) targetEmph = 1.0;
+      else if (i === nextRingIndex + 1) targetEmph = 0.44;
+      else targetEmph = 0.17;
+    } else if (r.status === "missed") {
+      targetEmph = 0.25;
+    } else {
+      targetEmph = 1.0;
+    }
+
+    r.emphasisCur += (targetEmph - r.emphasisCur) * lerpAlpha;
+    const targetMissed = r.status === "missed" ? 1.0 : 0.0;
+    r.missedCur += (targetMissed - r.missedCur) * lerpAlpha;
+
+    if (r.status === "passed") {
+      r.passAge += dt;
+      r.passFlash = Math.max(0, 1.0 - r.passAge / 0.24);
+      r.fadeOut = clamp(1.0 - Math.max(0, r.passAge - 0.10) / 0.42, 0, 1);
+      r.group.scale.setScalar(1.0 + r.passAge * 0.72);
+      if (r.fadeOut <= 0.005) {
+        r.group.visible = false;
+      }
+    }
+
+    if (r.group.visible) {
+      r.uniforms.uCamPos.value.copy(camera.position);
+      r.uniforms.uEmphasis.value = r.emphasisCur;
+      r.uniforms.uMissed.value = r.missedCur;
+      r.uniforms.uPassFlash.value = r.passFlash;
+      r.uniforms.uFadeOut.value = r.fadeOut;
+      r.uniforms.uTime.value = totalTime;
+      r.uniforms.uFrame.value = frameCount;
+
+      r.rimMat.color.copy(r.baseColor).lerp(r.missedColor, r.missedCur);
+      if (r.passFlash > 0.01) {
+        r.rimMat.color.lerp(new THREE.Color(1, 0.98, 0.9), r.passFlash * 0.85);
+      }
+      const rimAlpha = (0.12 + 0.58 * r.emphasisCur) * (1 - r.missedCur * 0.65) * r.fadeOut;
+      r.rimMat.opacity = clamp(rimAlpha + r.passFlash * 0.5, 0, 0.95);
+    }
+  }
+}
+
+function checkCheckpointProgress() {
+  if (checkpointRings.length === 0 || nextRingIndex >= checkpointRings.length) return;
+
+  // Check active ring and up to 2 rings ahead so skipping a missed ring still counts the next ring cleanly
+  const maxCheck = Math.min(nextRingIndex + 2, checkpointRings.length - 1);
+  for (let k = nextRingIndex; k <= maxCheck; k++) {
+    const r = checkpointRings[k];
+    if (r.status !== "upcoming") continue;
+
+    const dPrev = (prevCraftPos.x - r.x) * r.forwardX + (prevCraftPos.z - r.z) * r.forwardZ;
+    const dCurr = (craftPos.x - r.x) * r.forwardX + (craftPos.z - r.z) * r.forwardZ;
+
+    const crossedPlane = dPrev <= 6 && dCurr >= -6;
+    const nearPlane = Math.abs(dCurr) <= 10;
+
+    if (crossedPlane || nearPlane) {
+      // Closest point on flight segment to the ring plane
+      const denom = dCurr - dPrev;
+      const t = Math.abs(denom) > 1e-4 ? clamp(-dPrev / denom, 0, 1) : 1.0;
+      const cx = prevCraftPos.x + (craftPos.x - prevCraftPos.x) * t;
+      const cy = prevCraftPos.y + (craftPos.y - prevCraftPos.y) * t;
+      const cz = prevCraftPos.z + (craftPos.z - prevCraftPos.z) * t;
+
+      const rx = -r.forwardZ;
+      const rz = r.forwardX;
+      const lat = (cx - r.x) * rx + (cz - r.z) * rz;
+      const dy = cy - r.y;
+      const radialDist = Math.hypot(lat, dy);
+
+      // Generous disc hit radius (1.12x) so flying near the glowing rim feels rewarding
+      if (radialDist <= r.radius * 1.12) {
+        for (let j = nextRingIndex; j < k; j++) {
+          if (checkpointRings[j].status === "upcoming") {
+            checkpointRings[j].status = "missed";
+          }
+        }
+        r.status = "passed";
+        r.passFlash = 1.0;
+        r.passAge = 0;
+        ringsPassed += 1;
+        nextRingIndex = k + 1;
+        spawnRingBurst(r);
+        updateHudRings();
+
+        if (r.isFinish) {
+          gameState = "finished";
+          showStatus("finished");
+        }
+        return;
+      }
+    }
+  }
+
+  // Check if the player flew past the active next ring without passing through its disc
+  const active = checkpointRings[nextRingIndex];
+  if (active && active.status === "upcoming") {
+    const dCurr = (craftPos.x - active.x) * active.forwardX + (craftPos.z - active.z) * active.forwardZ;
+    if (dCurr > active.radius * 1.45) {
+      active.status = "missed";
+      nextRingIndex += 1;
+      if (active.isFinish) {
+        const rx = -active.forwardZ;
+        const rz = active.forwardX;
+        const lat = Math.abs((craftPos.x - active.x) * rx + (craftPos.z - active.z) * rz);
+        if (lat <= active.radius * 5.5) {
+          gameState = "finished";
+          showStatus("finished");
+        }
+      }
+    }
+  }
 }
 
 // ============================================================================
@@ -767,21 +1156,24 @@ function showStatus(mode, reasonText = "") {
   topChrome.classList.remove("dimmed");
   statusTitle.classList.remove("crashed", "finished");
 
+  const totalRings = checkpointRings.length || CONFIG.CHECKPOINT_COUNT;
+
   if (mode === "finished") {
-    const { best, isNewBest } = saveBestTime(currentTerrainKey, elapsedRunTime);
+    const { best, isNewBest } = saveBestResult(currentTerrainKey, ringsPassed, totalRings, elapsedRunTime);
     statusKicker.textContent = isNewBest ? "NEW BEST · VALLEY COMPLETE" : "VALLEY COMPLETE";
-    statusTitle.textContent = formatTimer(elapsedRunTime);
+    statusTitle.textContent = `${ringsPassed} / ${totalRings} rings · ${formatTimer(elapsedRunTime)}`;
     statusTitle.classList.add("finished");
     statusStats.innerHTML =
-      `<span>Time ${formatTimer(elapsedRunTime)}</span>` +
-      `<span>Best ${formatTimer(best)}</span>`;
+      `<span>Best ${best.rings} / ${best.total} rings · ${formatTimer(best.time)}</span>`;
     statusRetryBtn.textContent = "R to fly again";
     statusCustomBtn.style.display = "inline-flex";
   } else {
     statusKicker.textContent = reasonText || "TERRAIN IMPACT";
     statusTitle.textContent = "CRASHED";
     statusTitle.classList.add("crashed");
-    statusStats.innerHTML = `<span>Survived ${formatTimer(elapsedRunTime)}</span>`;
+    statusStats.innerHTML =
+      `<span>${ringsPassed} / ${totalRings} rings</span>` +
+      `<span>Survived ${formatTimer(elapsedRunTime)}</span>`;
     statusRetryBtn.textContent = "R to retry";
     statusCustomBtn.style.display = "inline-flex";
   }
@@ -806,17 +1198,26 @@ function startFlight() {
 
 function resetRun() {
   if (isNoKeyboardDevice || !heightData) return;
+  resetCheckpointRings();
+
   const approachFinish = new URLSearchParams(window.location.search).get("approach") === "finish";
-  if (approachFinish && finishRingGroup) {
-    const startW = uvToWorld(CONFIG.START_POS.u, CONFIG.START_POS.v);
-    yaw = Math.atan2(-(finishCenter.x - startW.x), -(finishCenter.z - startW.z));
-    const fx0 = -Math.sin(yaw);
-    const fz0 = -Math.cos(yaw);
-    const spawnX = finishCenter.x - fx0 * 155;
-    const spawnZ = finishCenter.z - fz0 * 155;
+  const lastRing = checkpointRings.length > 0 ? checkpointRings[checkpointRings.length - 1] : null;
+  if (approachFinish && lastRing) {
+    // Position cat cleanly in front of the final checkpoint ring for end-to-end finish verification
+    nextRingIndex = checkpointRings.length - 1;
+    ringsPassed = Math.max(0, checkpointRings.length - 1);
+    for (let i = 0; i < checkpointRings.length - 1; i++) {
+      checkpointRings[i].status = "passed";
+      checkpointRings[i].group.visible = false;
+    }
+    updateHudRings();
+
+    yaw = Math.atan2(-lastRing.forwardX, -lastRing.forwardZ);
+    const spawnX = lastRing.x - lastRing.forwardX * 155;
+    const spawnZ = lastRing.z - lastRing.forwardZ * 155;
     craftPos.set(
       spawnX,
-      Math.max(finishCenter.y, sampleHeightWorld(spawnX, spawnZ) + 28),
+      Math.max(lastRing.y, sampleHeightWorld(spawnX, spawnZ) + 28),
       spawnZ
     );
   } else {
@@ -839,7 +1240,8 @@ function resetRun() {
   elapsedRunTime = 0;
   gameState = "playing";
 
-  hudTimer.textContent = formatTimer(0);
+  hudClock.textContent = formatTimer(0);
+  updateHudRings();
   hudTimer.classList.add("visible");
   topChrome.classList.add("dimmed");
   hideStatus();
@@ -991,6 +1393,20 @@ function renderValleyFoundPreview(name, route, backdropImg) {
     ctx.restore();
   }
 
+  // Draw checkpoint ring dots along the route
+  if (route.rings && route.rings.length > 0) {
+    for (let i = 0; i < route.rings.length - 1; i++) {
+      const r = route.rings[i];
+      ctx.beginPath();
+      ctx.arc(r.u * w, r.v * h, 3.6, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff1c2";
+      ctx.fill();
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = "rgba(10, 14, 20, 0.75)";
+      ctx.stroke();
+    }
+  }
+
   // Start marker
   const sx = route.startPos.u * w;
   const sy = route.startPos.v * h;
@@ -1022,7 +1438,8 @@ function renderValleyFoundPreview(name, route, backdropImg) {
 
   const maxPct = Math.round(route.maxElev * 100);
   const ceilPct = Math.round(route.cloudCeilingRatio * 100);
-  valleyFoundMeta.textContent = `Valley peak ${maxPct}% · Cloud ceiling ${ceilPct}% · ${gridSize}×${gridSize}`;
+  const nRings = route.rings ? route.rings.length : CONFIG.CHECKPOINT_COUNT;
+  valleyFoundMeta.textContent = `${nRings} rings · Valley peak ${maxPct}% · Ceiling ${ceilPct}%`;
 
   // Animate 2-second countdown line then launch flight
   valleyCountdownFill.style.transition = "none";
@@ -1083,7 +1500,13 @@ async function handleZipFile(file) {
         reject(new Error("Something went wrong reading that bundle in your browser."));
       };
       worker.postMessage(
-        { type: "processZip", buffer, fileName: file.name, worldSize: CONFIG.WORLD_SIZE },
+        {
+          type: "processZip",
+          buffer,
+          fileName: file.name,
+          worldSize: CONFIG.WORLD_SIZE,
+          ringCount: CONFIG.CHECKPOINT_COUNT,
+        },
         [buffer]
       );
     });
@@ -1132,6 +1555,7 @@ async function handleZipFile(file) {
 
     recomputeHeightStats();
     mountTerrain(colorTex, normalTex);
+    mountCheckpointRings(result.route.rings);
     hideProgress();
     isProcessingZip = false;
 
@@ -1219,6 +1643,23 @@ function renderMapDebugCanvas() {
     ctx.setLineDash([5, 4]);
     ctx.stroke();
     ctx.restore();
+  }
+
+  if (checkpointRings.length > 0) {
+    for (let i = 0; i < checkpointRings.length - 1; i++) {
+      const r = checkpointRings[i];
+      ctx.beginPath();
+      ctx.arc(r.u * w, r.v * h, i === nextRingIndex ? 4.8 : 3.2, 0, Math.PI * 2);
+      ctx.fillStyle =
+        r.status === "passed"
+          ? "#34d399"
+          : r.status === "missed"
+          ? "#7c8591"
+          : i === nextRingIndex
+          ? "#ffd15c"
+          : "rgba(255, 241, 194, 0.7)";
+      ctx.fill();
+    }
   }
 
   const sx = CONFIG.START_POS.u * w;
@@ -1498,7 +1939,7 @@ function animate(now) {
   } else if (gameState === "playing") {
     totalTime += dt;
     elapsedRunTime += dt;
-    hudTimer.textContent = formatTimer(elapsedRunTime);
+    hudClock.textContent = formatTimer(elapsedRunTime);
 
     const left = keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0;
     const right = keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0;
@@ -1543,11 +1984,8 @@ function animate(now) {
     aircraft.position.copy(craftPos);
     aircraft.rotation.set(pitch, yaw, bankAngle);
 
-    // 1. Finish ring check
-    if (distPointToSegment(finishCenter, prevCraftPos, craftPos) <= CONFIG.FINISH_POS.radius) {
-      gameState = "finished";
-      showStatus("finished");
-    }
+    // 1. Ordered holographic checkpoint ring pass / miss / finish check
+    checkCheckpointProgress();
 
     // 2. Terrain collision check (full-resolution bilinear heightfield)
     if (gameState === "playing") {
@@ -1613,10 +2051,8 @@ function animate(now) {
 
   if (skyDome) skyDome.position.copy(camera.position);
   if (cloudPlane) cloudPlane.position.set(camera.position.x, cloudCeilingY, camera.position.z);
-  if (finishRingGroup) {
-    finishRingGroup.children[0].rotation.z = totalTime * 0.55;
-    finishRingGroup.children[1].rotation.z = -totalTime * 0.85;
-  }
+  updateCheckpointRingVisuals(dt);
+  updateParticleBursts(dt);
 
   if (skyUniforms) {
     skyUniforms.uTime.value = totalTime;
@@ -1691,6 +2127,7 @@ async function init() {
       cloudsShaderSrc,
       terrainShaderSrc,
       catShaderSrc,
+      ringShaderSrc,
       ,
       colorTex,
       normalTexPrimary,
@@ -1712,6 +2149,10 @@ async function init() {
         if (!r.ok) throw new Error("Failed to load ./shaders/cat.glsl");
         return r.text();
       }),
+      fetch("./shaders/ring.glsl").then((r) => {
+        if (!r.ok) throw new Error("Failed to load ./shaders/ring.glsl");
+        return r.text();
+      }),
       loadHeightfieldR16(`${CONFIG.TERRAIN_DIR}/height.r16`),
       loadTextureOptional(texLoader, colorUrl, true),
       loadTextureOptional(texLoader, normalUrl, false),
@@ -1724,10 +2165,45 @@ async function init() {
         ? await loadTextureOptional(texLoader, `${CONFIG.TERRAIN_DIR}/normal.png`, false)
         : null);
 
-    setProgress(0.85, "Building canyon…");
+    setProgress(0.80, "Placing canyon checkpoints…");
     terrainShaderSrcCached = terrainShaderSrc;
+    ringShaderSrcCached = ringShaderSrc;
     mapBackdropImage = backdropImg;
     currentTerrainKey = `demo::${gridSize}::${CONFIG.TERRAIN_WORLD_METRES}x${CONFIG.TERRAIN_HEIGHT_METRES}`;
+
+    // Discover the demo mountain's valley route & rhythmic holographic checkpoint rings in the Web Worker
+    const worker = ensureTerrainWorker();
+    const demoRoute = await new Promise((resolve, reject) => {
+      const reqId = `demo_${Date.now()}`;
+      const onMsg = (ev) => {
+        if (ev.data?.requestId !== reqId) return;
+        worker.removeEventListener("message", onMsg);
+        if (ev.data.type === "error") reject(new Error(ev.data.message));
+        else resolve(ev.data.route);
+      };
+      worker.addEventListener("message", onMsg);
+      const copyBuf = heightData.slice().buffer;
+      worker.postMessage(
+        {
+          type: "findValley",
+          requestId: reqId,
+          buffer: copyBuf,
+          gridSize,
+          worldSize: CONFIG.WORLD_SIZE,
+          heightScale: CONFIG.HEIGHT_SCALE,
+          ringCount: CONFIG.CHECKPOINT_COUNT,
+        },
+        [copyBuf]
+      );
+    });
+
+    CONFIG.CLOUD_CEILING_RATIO = demoRoute.cloudCeilingRatio;
+    CONFIG.START_POS = demoRoute.startPos;
+    CONFIG.FINISH_POS = demoRoute.finishPos;
+    activeRouteWaypoints = demoRoute.waypoints;
+    recomputeHeightStats();
+
+    setProgress(0.92, "Building canyon…");
 
     // 1. Sky dome
     skyDome = new THREE.Mesh(
@@ -1746,12 +2222,11 @@ async function init() {
     cloudPlane.frustumCulled = false;
     scene.add(cloudPlane);
 
-    // 3. Flying Cat & Finish Ring
+    // 3. Flying Cat & Holographic Checkpoint Rings
     aircraft = createFlyingCatMesh(catShaderSrc);
     scene.add(aircraft);
 
-    finishRingGroup = createFinishRing();
-    scene.add(finishRingGroup);
+    mountCheckpointRings(demoRoute.rings);
 
     // 4. Mount demo terrain mesh
     mountTerrain(colorTex, normalTex);
@@ -1769,6 +2244,9 @@ async function init() {
       getState: () => ({
         gameState,
         elapsedRunTime,
+        ringsPassed,
+        totalRings: checkpointRings.length,
+        nextRingIndex,
         gridSize,
         maxTerrainHeight,
         cloudCeilingY,
@@ -1780,13 +2258,6 @@ async function init() {
       startFlight,
       resetRun,
       showTitleScreen,
-      // Allows deterministic finish-screen verification in tests without changing normal play
-      triggerFinishForTest: () => {
-        if (gameState !== "playing") startFlight();
-        elapsedRunTime = 34.2;
-        gameState = "finished";
-        showStatus("finished");
-      },
     };
 
     lastTs = performance.now();

@@ -161,21 +161,21 @@
       padding: 7px 9px;
     }
 
-    /* In-flight HUD: timer only, top centre, small */
+    /* In-flight HUD: timer + ring counter, top centre, small */
     #hud-timer {
       position: fixed;
       top: 20px;
       left: 50%;
       transform: translateX(-50%);
       font-family: var(--font-mono);
-      font-size: 16px;
+      font-size: 15px;
       font-weight: 500;
       font-variant-numeric: tabular-nums;
-      letter-spacing: 0.1em;
-      padding: 5px 14px;
+      letter-spacing: 0.09em;
+      padding: 6px 16px;
       border-radius: 999px;
-      background: rgba(10, 14, 20, 0.38);
-      border: 1px solid rgba(245, 242, 235, 0.12);
+      background: rgba(10, 14, 20, 0.42);
+      border: 1px solid rgba(245, 242, 235, 0.14);
       backdrop-filter: blur(8px);
       -webkit-backdrop-filter: blur(8px);
       color: var(--ink);
@@ -184,10 +184,22 @@
       opacity: 0;
       transition: opacity 220ms ease;
       z-index: 20;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      white-space: nowrap;
     }
 
     #hud-timer.visible {
       opacity: 1;
+    }
+
+    .hud-sep {
+      opacity: 0.35;
+    }
+
+    #hud-rings {
+      color: var(--accent);
     }
 
     /* =====================================================================
@@ -630,6 +642,9 @@
 
     #status-title.finished {
       color: var(--accent);
+      font-size: clamp(24px, 3.4vw, 38px);
+      letter-spacing: 0.08em;
+      text-indent: 0.08em;
     }
 
     #status-stats {
@@ -863,8 +878,12 @@
     </button>
   </div>
 
-  <!-- In-flight HUD: timer only, top centre, small -->
-  <div id="hud-timer">0:00</div>
+  <!-- In-flight HUD: timer + ring counter, top centre, small -->
+  <div id="hud-timer">
+    <span id="hud-clock">0:00</span>
+    <span class="hud-sep">&middot;</span>
+    <span id="hud-rings">0 / 12</span>
+  </div>
 
   <!-- Title Screen -->
   <section id="title-screen" aria-label="Valley Flight title screen">
