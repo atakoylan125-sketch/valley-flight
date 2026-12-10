@@ -13,8 +13,8 @@ The bundled GLSL shaders in `shaders/` inline functions from `shader-skills` (`s
   - Direct calls: `billowFbm`, `fbm`, `phaseDualHG`, `beerPowder`, `volumeStep`, `distanceFog`, `hash12`, `tonemapAgX`, `linearToSrgb`, `ditherTPDF`
   - Transitive helpers & constants: `PI`, `TAU`, `FBM_MAX_OCTAVES`, `pcgHash`, `pcg3d`, `uintToUnit`, `hash22`, `hash33`, `quinticFade`, `quinticFadeDeriv`, `latticeGradient`, `gradientNoiseD`, `gradientNoise`, `latticeGradDot`, `phaseHG`
 - **`shaders/terrain.glsl`**
-  - Direct calls: `srgbToLinear`, `fbm`, `fbmLod`, `gradientNoiseD`, `heightFog`, `distanceFog`, `phaseCornetteShanks`, `tonemapAgX`, `linearToSrgb`, `ditherTPDF`
-  - Transitive helpers & constants: `PI`, `TAU`, `FBM_MAX_OCTAVES`, `pcgHash`, `pcg3d`, `uintToUnit`, `hash12`, `hash22`, `hash33`, `quinticFade`, `quinticFadeDeriv`, `latticeGradient`, `gradientNoise`, `latticeGradDot`
+  - Direct calls: `srgbToLinear`, `gradientNoise`, `gradientNoiseD`, `heightFog`, `distanceFog`, `phaseCornetteShanks`, `tonemapAgX`, `linearToSrgb`, `ditherTPDF`
+  - Transitive helpers & constants: `PI`, `TAU`, `pcgHash`, `pcg3d`, `uintToUnit`, `hash12`, `hash22`, `hash33`, `quinticFade`, `quinticFadeDeriv`, `latticeGradient`, `latticeGradDot`
 - **`shaders/cat.glsl`**
   - Direct calls: `sdSphere`, `sdCapsule`, `sdRoundCone`, `sdEllipsoid`, `sminCubic`, `smoothSubtract`, `iBox`, `fbm`, `gradientNoiseD`, `shadePBR`, `wrapDiffuse`, `hemisphereLight`, `rimLight`, `translucency`, `distanceFog`, `srgbToLinear`, `tonemapAgX`, `linearToSrgb`, `ditherTPDF`
   - Transitive helpers & constants: `PI`, `TAU`, `FBM_MAX_OCTAVES`, `pcgHash`, `pcg3d`, `uintToUnit`, `hash12`, `hash22`, `hash33`, `quinticFade`, `quinticFadeDeriv`, `latticeGradient`, `gradientNoise`, `latticeGradDot`, `smin`, `smax`, `fresnelSchlick`, `distributionGGX`, `visibilitySmithGGX`, `specularGGX`

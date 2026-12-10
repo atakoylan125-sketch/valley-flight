@@ -55,9 +55,10 @@ const CONFIG = {
 
   // Performance & rendering
   MAX_PIXEL_RATIO: 1.5,          // Cap Retina DPR at 1.5 (cuts 4x pixel load to 2.25x with sharp edges)
-  ADAPTIVE_RES_MIN: 0.7,         // Adaptive resolution lower bound (0.7..1.0 of capped DPR)
+  ADAPTIVE_RES_MIN: 0.85,        // Adaptive resolution floor (0.85..1.0 of capped DPR -> min 1.275 DPR on Retina)
   ADAPTIVE_RES_MAX: 1.0,
   TARGET_FRAME_MS: 16.67,        // 60 fps target
+  NEAR_DETAIL_RANGE: 800,        // World units for full triplanar rock + fine octaves (covers p90 canyon walls)
 
   // Default demo route (West volcanic canyon mouth -> East glacial delta valley)
   START_POS: { u: 0.070, v: 0.340, altitudeOffset: 105, headingRad: -Math.PI / 2 },
@@ -321,7 +322,10 @@ function loadImageOptional(url) {
 // ============================================================================
 // THREE.JS SCENE & SHADER SETUP
 // ============================================================================
-const isCaptureMode = new URLSearchParams(window.location.search).get("capture") === "v1.1";
+const _urlParams = new URLSearchParams(window.location.search);
+const isCaptureMode = _urlParams.get("capture") === "v1.1";
+const _nearParam = parseFloat(_urlParams.get("near") || "0");
+if (_nearParam > 0) CONFIG.NEAR_DETAIL_RANGE = _nearParam;
 
 let adaptiveScale = 1.0;
 let adaptiveFramesSeen = 0;
@@ -466,13 +470,15 @@ function buildSkyMaterial(bundledSkyGlsl) {
     side: THREE.BackSide,
     depthWrite: false,
     depthTest: true,
+    depthFunc: THREE.LessEqualDepth,
     uniforms: skyUniforms,
     vertexShader: `
       out vec3 vDir;
       void main() {
         vDir = position;
-        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-        gl_Position = projectionMatrix * mvPosition;
+        vec4 clip = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        // Place sky at far plane (z/w = 1.0) so hardware Early-Z skips 100% of mountain-occluded pixels
+        gl_Position = clip.xyww;
       }
     `,
     fragmentShader: `
@@ -603,6 +609,7 @@ function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex, masksTex,
     uNormalFlipY: { value: CONFIG.NORMAL_MAP_FLIP_Y ? -1.0 : 1.0 },
     uCamPos: { value: new THREE.Vector3() },
     uSunDir: { value: sunDir.clone() },
+    uNearRange: { value: CONFIG.NEAR_DETAIL_RANGE },
     uFrame: { value: 0 },
   };
 
@@ -631,6 +638,7 @@ function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex, masksTex,
       uniform float uNormalFlipY;
       uniform vec3 uCamPos;
       uniform vec3 uSunDir;
+      uniform float uNearRange;
       uniform int uFrame;
       in vec2 vUv;
       in vec3 vWorldPos;
@@ -659,6 +667,7 @@ function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex, masksTex,
           vWorldPos,
           uCamPos,
           uSunDir,
+          uNearRange,
           gl_FragCoord.xy,
           uFrame
         );
@@ -2497,12 +2506,13 @@ async function init() {
 
     setProgress(0.92, "Building canyon…");
 
-    // 1. Sky dome
+    // 1. Sky dome (renderOrder = 1 after opaque terrain so Early-Z skips occluded sky pixels)
     skyDome = new THREE.Mesh(
       new THREE.SphereGeometry(CONFIG.WORLD_SIZE * 4.2, 32, 20),
       buildSkyMaterial(skyShaderSrc)
     );
-    skyDome.renderOrder = -2;
+    skyDome.renderOrder = 1;
+    skyDome.frustumCulled = false;
     scene.add(skyDome);
 
     // 2. Half-resolution volumetric cloud ceiling canopy + full-res depth-tested upsample
