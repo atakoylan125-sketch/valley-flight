@@ -34,7 +34,7 @@ const CONFIG = {
   CLOUD_CEILING_RATIO: 0.85,
   CLOUD_THICKNESS: 135,
   COLLISION_MARGIN: 3.0,
-  CHECKPOINT_COUNT: 12,          // 10–14 holographic rings along the valley route (last = finish)
+  CHECKPOINT_COUNT: 7,           // 6–8 holographic rings placed at the tightest canyon spots (last = finish)
 
   // Flying cat SDF scale & motion
   CAT_SCALE: 1.55,
@@ -1200,9 +1200,29 @@ function resetRun() {
   if (isNoKeyboardDevice || !heightData) return;
   resetCheckpointRings();
 
-  const approachFinish = new URLSearchParams(window.location.search).get("approach") === "finish";
+  const urlParams = new URLSearchParams(window.location.search);
+  const approachFinish = urlParams.get("approach") === "finish";
+  const approachRingParam = urlParams.get("ring");
   const lastRing = checkpointRings.length > 0 ? checkpointRings[checkpointRings.length - 1] : null;
-  if (approachFinish && lastRing) {
+  if (approachRingParam !== null && checkpointRings.length > 0) {
+    const rIdx = clamp(parseInt(approachRingParam, 10) - 1, 0, checkpointRings.length - 1);
+    const targetRing = checkpointRings[rIdx];
+    nextRingIndex = rIdx;
+    ringsPassed = rIdx;
+    for (let i = 0; i < rIdx; i++) {
+      checkpointRings[i].status = "passed";
+      checkpointRings[i].group.visible = false;
+    }
+    updateHudRings();
+    yaw = Math.atan2(-targetRing.forwardX, -targetRing.forwardZ);
+    const spawnX = targetRing.x - targetRing.forwardX * 195;
+    const spawnZ = targetRing.z - targetRing.forwardZ * 195;
+    craftPos.set(
+      spawnX,
+      Math.max(targetRing.y, sampleHeightWorld(spawnX, spawnZ) + 28),
+      spawnZ
+    );
+  } else if (approachFinish && lastRing) {
     // Position cat cleanly in front of the final checkpoint ring for end-to-end finish verification
     nextRingIndex = checkpointRings.length - 1;
     ringsPassed = Math.max(0, checkpointRings.length - 1);

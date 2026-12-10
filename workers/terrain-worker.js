@@ -189,11 +189,25 @@ function sampleFootprintMaxWorker(heightU16, gridSize, worldSize, heightScale, x
 }
 
 /**
- * Generates evenly spaced holographic checkpoint rings along the discovered valley centerline.
- * Adds gentle sideways & vertical rhythm while guaranteeing every ring clears terrain & clouds.
+ * Measures distance from (x, z) along unit direction (dx, dz) until terrain reaches targetY.
+ * Returns maxDist if no wall rises to targetY within maxDist.
  */
-function generateCheckpointRings(smoothPts, heightU16, gridSize, worldSize, heightScale, maxTerrainH, cloudCeilingRatio, ringCount = 12) {
-  // Compute cumulative arc length in world units
+function measureWallDist(heightU16, gridSize, worldSize, heightScale, x, z, dx, dz, targetY, maxDist = 320, step = 8) {
+  for (let d = step; d <= maxDist; d += step) {
+    const sx = x + dx * d;
+    const sz = z + dz * d;
+    const h = sampleHeightWorldWorker(heightU16, gridSize, worldSize, heightScale, sx, sz);
+    if (h >= targetY) return d;
+  }
+  return maxDist;
+}
+
+/**
+ * Places 6–8 holographic checkpoint rings (last = finish) at the hardest, tightest points
+ * along the valley route: narrow gaps between ridges, tight canyon bends, and low passes,
+ * while guaranteeing every ring is clearly passable (diameter + margin) above terrain and below clouds.
+ */
+function generateCheckpointRings(smoothPts, heightU16, gridSize, worldSize, heightScale, maxTerrainH, cloudCeilingRatio, ringCount = 7) {
   const cumLen = new Float32Array(smoothPts.length);
   cumLen[0] = 0;
   for (let i = 1; i < smoothPts.length; i++) {
@@ -219,95 +233,193 @@ function generateCheckpointRings(smoothPts, heightU16, gridSize, worldSize, heig
     return { u, v, x: (u - 0.5) * worldSize, z: (v - 0.5) * worldSize };
   }
 
-  let ceilingRatio = cloudCeilingRatio;
-  let ceilingY = maxTerrainH * ceilingRatio;
-  const rings = [];
-
-  // Place ring 0 at ~10% along the valley so it sits invitingly straight ahead on takeoff,
-  // evenly spacing all ringCount rings up to 100% (the finish ring).
-  const startFrac = 0.10;
-  for (let i = 0; i < ringCount; i++) {
-    const frac = startFrac + (1.0 - startFrac) * (i / Math.max(1, ringCount - 1));
-    const dAlong = frac * totalLen;
-    const isFinish = i === ringCount - 1;
-    const radius = isFinish ? 48 : 42;
-
-    const pCur = pointAtDist(dAlong);
+  function tangentAtDist(dAlong) {
     const pBack = pointAtDist(dAlong - 48);
     const pFwd = pointAtDist(dAlong + 48);
     let tx = pFwd.x - pBack.x;
     let tz = pFwd.z - pBack.z;
-    const tLen = Math.hypot(tx, tz) || 1;
-    tx /= tLen;
-    tz /= tLen;
+    const len = Math.hypot(tx, tz) || 1;
+    return { tx: tx / len, tz: tz / len };
+  }
 
-    // Perpendicular right vector in XZ plane
+  let ceilingRatio = cloudCeilingRatio;
+  let ceilingY = maxTerrainH * ceilingRatio;
+
+  const ringRadius = 35;      // Slightly tighter than 42, still generous; challenge comes from surrounding walls
+  const finishRadius = 42;
+  const sideMargin = 24;      // Required extra clearance beyond ring radius on EACH side (gap >= diam + 48)
+  const minGroundMargin = 9;  // Bottom rim clearance above terrain footprint
+  const minCeilingMargin = 16;
+
+  // Build finish ring at end of route first so ceiling headroom & spacing are exact
+  const finishPt = pointAtDist(totalLen);
+  const finishTan = tangentAtDist(totalLen);
+  const finFoot = sampleFootprintMaxWorker(heightU16, gridSize, worldSize, heightScale, finishPt.x, finishPt.z, finishRadius * 0.8);
+  const finMinY = finFoot + finishRadius + minGroundMargin;
+  if (finMinY + finishRadius + minCeilingMargin > ceilingY && maxTerrainH > 1) {
+    ceilingRatio = Math.min(0.97, Number(((finMinY + finishRadius + minCeilingMargin) / maxTerrainH).toFixed(2)));
+    ceilingY = maxTerrainH * ceilingRatio;
+  }
+  const finMaxY = Math.max(finMinY, ceilingY - finishRadius - minCeilingMargin);
+  const finY = Math.min(finMaxY, finMinY + Math.min(20, (finMaxY - finMinY) * 0.25));
+  const finishRing = {
+    dAlong: totalLen,
+    u: Number((finishPt.x / worldSize + 0.5).toFixed(4)),
+    v: Number((finishPt.z / worldSize + 0.5).toFixed(4)),
+    x: finishPt.x,
+    y: finY,
+    z: finishPt.z,
+    radius: finishRadius,
+    yawRad: Math.atan2(-finishTan.tx, -finishTan.tz),
+    forwardX: finishTan.tx,
+    forwardZ: finishTan.tz,
+    isFinish: true,
+    gapWidth: 999,
+    difficulty: 0,
+  };
+
+  // Sample dense candidate stations along the interior valley route (10% .. 90% of arc length)
+  const sampleCount = 150;
+  const candidates = [];
+  const startMinDist = Math.max(175, totalLen * 0.09);
+  const endMaxDist = totalLen - Math.max(190, totalLen * 0.10);
+
+  for (let s = 0; s < sampleCount; s++) {
+    const dAlong = startMinDist + ((endMaxDist - startMinDist) * s) / Math.max(1, sampleCount - 1);
+    const pCur = pointAtDist(dAlong);
+    const { tx, tz } = tangentAtDist(dAlong);
     const rx = -tz;
     const rz = tx;
 
-    // Subtle sideways rhythm inside the valley (first & last rings stay centered)
+    // Initial center height nestled low inside the V-shaped canyon so walls flank both sides closely
+    let footMax = sampleFootprintMaxWorker(heightU16, gridSize, worldSize, heightScale, pCur.x, pCur.z, ringRadius * 0.8);
+    let minCenterY = footMax + ringRadius + minGroundMargin;
+    let maxCenterY = ceilingY - ringRadius - minCeilingMargin;
+    if (minCenterY > maxCenterY) continue; // Not enough vertical headroom under cloud ceiling
+
+    let wy = Math.min(maxCenterY, minCenterY + Math.min(8, (maxCenterY - minCenterY) * 0.08));
+
+    // Measure wall distances on both sides at flight altitude wy (plus slightly above center for steep walls)
+    const probeY = wy + ringRadius * 0.25;
+    let leftDist = measureWallDist(heightU16, gridSize, worldSize, heightScale, pCur.x, pCur.z, -rx, -rz, probeY, 340, 8);
+    let rightDist = measureWallDist(heightU16, gridSize, worldSize, heightScale, pCur.x, pCur.z, rx, rz, probeY, 340, 8);
+
+    // Re-center ring cleanly inside the gap between both canyon walls if one wall is closer
     let wx = pCur.x;
     let wz = pCur.z;
-    if (i > 0 && !isFinish) {
-      const baseGround = sampleHeightWorldWorker(heightU16, gridSize, worldSize, heightScale, pCur.x, pCur.z);
-      const targetLat = Math.sin(i * 1.48 + 0.45) * 34;
-      for (const scale of [1.0, 0.65, 0.35, 0.0]) {
-        const candX = pCur.x + rx * targetLat * scale;
-        const candZ = pCur.z + rz * targetLat * scale;
-        const candFoot = sampleFootprintMaxWorker(heightU16, gridSize, worldSize, heightScale, candX, candZ, radius * 0.78);
-        if (candFoot <= baseGround + 26 || scale === 0) {
-          wx = candX;
-          wz = candZ;
-          break;
-        }
+    if (leftDist < 340 && rightDist < 340) {
+      const shift = Math.max(-42, Math.min(42, (rightDist - leftDist) * 0.5));
+      const candX = pCur.x + rx * shift;
+      const candZ = pCur.z + rz * shift;
+      const shiftedFoot = sampleFootprintMaxWorker(heightU16, gridSize, worldSize, heightScale, candX, candZ, ringRadius * 0.8);
+      const shiftedMinY = shiftedFoot + ringRadius + minGroundMargin;
+      if (shiftedMinY <= maxCenterY) {
+        wx = candX;
+        wz = candZ;
+        footMax = shiftedFoot;
+        minCenterY = shiftedMinY;
+        wy = Math.min(maxCenterY, minCenterY + Math.min(8, (maxCenterY - minCenterY) * 0.08));
+        leftDist = measureWallDist(heightU16, gridSize, worldSize, heightScale, wx, wz, -rx, -rz, wy + ringRadius * 0.25, 340, 8);
+        rightDist = measureWallDist(heightU16, gridSize, worldSize, heightScale, wx, wz, rx, rz, wy + ringRadius * 0.25, 340, 8);
       }
     }
 
-    const footMaxGround = sampleFootprintMaxWorker(heightU16, gridSize, worldSize, heightScale, wx, wz, radius * 0.82);
-    const minCenterY = footMaxGround + radius + 12;
-
-    // Guarantee cloud ceiling clears every ring with comfortable headroom
-    const neededCeilingY = minCenterY + radius + 16;
-    if (neededCeilingY > ceilingY && maxTerrainH > 1) {
-      ceilingRatio = Math.min(0.97, Number((neededCeilingY / maxTerrainH).toFixed(2)));
-      ceilingY = maxTerrainH * ceilingRatio;
+    // Strict passability gate: gap must be clearly wider than ring diameter + safety margin on BOTH sides
+    if (leftDist < ringRadius + sideMargin || rightDist < ringRadius + sideMargin) {
+      // Try lifting slightly higher in the V-shaped canyon where the gap widens; skip if still too narrow
+      const liftedY = Math.min(maxCenterY, wy + 28);
+      const l2 = measureWallDist(heightU16, gridSize, worldSize, heightScale, wx, wz, -rx, -rz, liftedY + ringRadius * 0.25, 340, 8);
+      const r2 = measureWallDist(heightU16, gridSize, worldSize, heightScale, wx, wz, rx, rz, liftedY + ringRadius * 0.25, 340, 8);
+      if (l2 < ringRadius + sideMargin || r2 < ringRadius + sideMargin) continue;
+      wy = liftedY;
+      leftDist = l2;
+      rightDist = r2;
     }
 
-    const maxCenterY = Math.max(minCenterY, ceilingY - radius - 16);
-    const availHeadroom = Math.max(0, maxCenterY - minCenterY);
+    const gapWidth = leftDist + rightDist;
 
-    // Gentle rhythmic vertical wave (higher/lower within valley headroom)
-    const wave = 0.5 + 0.5 * Math.sin(i * 1.62 + 0.3);
-    const rhythmLift = isFinish ? Math.min(22, availHeadroom * 0.25) : Math.min(10 + wave * 38, availHeadroom * 0.45);
-    const wy = Math.min(maxCenterY, minCenterY + rhythmLift);
+    // 1. Two-sided canyon pinch score (strongest when ridges close in tightly on BOTH sides)
+    const leftCloseness = Math.max(0, 1.0 - leftDist / 340);
+    const rightCloseness = Math.max(0, 1.0 - rightDist / 340);
+    const twoSidedPinch = Math.min(leftCloseness, rightCloseness); // high only when BOTH walls are close
+    const meanCloseness = 0.5 * (leftCloseness + rightCloseness);
+    const narrowness = Math.max(0, 1.0 - (gapWidth - (ringRadius * 2 + sideMargin * 2)) / 420);
 
-    // Three.js ring plane faces +Z/-Z; yawRad aligns its normal along local tangent (tx, tz)
-    const yawRad = Math.atan2(-tx, -tz);
+    // 2. Canyon bend curvature score (sharp turns where the player must bank hard)
+    const tPrev = tangentAtDist(dAlong - 95);
+    const tNext = tangentAtDist(dAlong + 95);
+    const dotT = Math.max(-1, Math.min(1, tPrev.tx * tNext.tx + tPrev.tz * tNext.tz));
+    const bendAngle = Math.acos(dotT); // radians
+    const bendScore = Math.min(1.0, bendAngle / 0.85);
 
-    rings.push({
-      index: i,
+    // 3. Pass / vertical squeeze score (higher valley saddles closer to the cloud ceiling)
+    const headroomFrac = Math.max(0, Math.min(1, (ceilingY - footMax) / Math.max(maxTerrainH, 1)));
+    const passSqueeze = 1.0 - headroomFrac;
+
+    const difficulty =
+      twoSidedPinch * 3.0 +
+      narrowness * 2.2 +
+      meanCloseness * 0.8 +
+      bendScore * 1.55 +
+      passSqueeze * 1.15;
+
+    candidates.push({
+      dAlong,
       u: Number((wx / worldSize + 0.5).toFixed(4)),
       v: Number((wz / worldSize + 0.5).toFixed(4)),
       x: wx,
       y: wy,
       z: wz,
-      radius,
-      yawRad,
+      radius: ringRadius,
+      yawRad: Math.atan2(-tx, -tz),
       forwardX: tx,
       forwardZ: tz,
-      hueT: isFinish ? 0.14 : (i / Math.max(1, ringCount - 1)) * 0.82,
-      isFinish,
+      isFinish: false,
+      gapWidth: Math.round(gapWidth),
+      leftDist: Math.round(leftDist),
+      rightDist: Math.round(rightDist),
+      bendDeg: Math.round((bendAngle * 180) / Math.PI),
+      difficulty,
     });
   }
+
+  // Greedily pick the hardest, tightest spots (5–7 interior spots -> 6–8 total rings including finish),
+  // skipping wide-open filler spots once we already have at least 5 genuine tight canyon pinches.
+  const maxInterior = Math.max(5, Math.min(7, ringCount));
+  const minInterior = 5;
+  const chosen = [];
+  const sortedByDiff = [...candidates].sort((a, b) => b.difficulty - a.difficulty);
+
+  let minSpacing = Math.max(195, (endMaxDist - startMinDist) / (maxInterior + 1.5));
+  for (const relax of [1.0, 0.82, 0.65]) {
+    const spacing = minSpacing * relax;
+    for (const c of sortedByDiff) {
+      if (chosen.length >= maxInterior) break;
+      if (chosen.length >= minInterior && c.difficulty < 2.4) break;
+      if (chosen.some((e) => Math.abs(e.dAlong - c.dAlong) < spacing)) continue;
+      chosen.push(c);
+    }
+    if (chosen.length >= minInterior) break;
+  }
+
+  // Sort chosen checkpoints back into route order from start to finish, then append finish ring
+  chosen.sort((a, b) => a.dAlong - b.dAlong);
+  const all = [...chosen, finishRing];
+
+  const rings = all.map((r, i) => ({
+    ...r,
+    index: i,
+    hueT: r.isFinish ? 0.14 : (i / Math.max(1, all.length - 1)) * 0.82,
+  }));
 
   return { rings, cloudCeilingRatio: ceilingRatio };
 }
 
 /**
  * Discovers the longest dramatic low valley crossing the terrain heightfield
- * and generates evenly spaced rhythmic checkpoint rings along the path.
+ * and generates 6–8 checkpoint rings at the tightest canyon spots along the path.
  */
-function findBestValleyRoute(heightU16, gridSize, worldSize, heightScale, ringCount = 12) {
+function findBestValleyRoute(heightU16, gridSize, worldSize, heightScale, ringCount = 7) {
   let maxU16 = 1;
   for (let i = 0; i < heightU16.length; i++) {
     if (heightU16[i] > maxU16) maxU16 = heightU16[i];
@@ -636,7 +748,7 @@ self.onmessage = (e) => {
         msg.gridSize,
         msg.worldSize || 2400,
         msg.heightScale,
-        msg.ringCount || 12
+        msg.ringCount || 7
       );
       self.postMessage({ type: "valleyDone", requestId: msg.requestId, route });
     } catch (err) {
@@ -745,7 +857,7 @@ self.onmessage = (e) => {
     const heightScale = worldSize * (reliefM / worldM);
 
     postProgress(0.82, "Finding the longest low valley…");
-    const route = findBestValleyRoute(heightU16, gridSize, worldSize, heightScale, msg.ringCount || 12);
+    const route = findBestValleyRoute(heightU16, gridSize, worldSize, heightScale, msg.ringCount || 7);
 
     // Copy into tightly-sized standalone Uint8Arrays so we never transfer the full 100 MB zip buffer
     // or hit duplicate ArrayBuffer transfer errors on STORED (level 0) zip entries.
