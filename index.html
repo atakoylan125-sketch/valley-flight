@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Valley Flight</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #101820;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      color: #f4f7fb;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    #viewport {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    /* Minimal HUD: timer only */
+    #hud-timer {
+      position: fixed;
+      top: 20px;
+      right: 24px;
+      font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+      font-size: 24px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.04em;
+      padding: 8px 16px;
+      border-radius: 10px;
+      background: rgba(10, 16, 24, 0.42);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    /* End-of-run overlay (crash / finish) */
+    #status-overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: rgba(8, 12, 18, 0.34);
+      backdrop-filter: blur(3px);
+      -webkit-backdrop-filter: blur(3px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 160ms ease;
+      z-index: 20;
+    }
+
+    #status-overlay.visible {
+      opacity: 1;
+    }
+
+    #status-title {
+      font-size: clamp(42px, 7vw, 76px);
+      font-weight: 800;
+      letter-spacing: 0.12em;
+      text-shadow: 0 4px 24px rgba(0, 0, 0, 0.55);
+    }
+
+    #status-title.crashed {
+      color: #ff6b5b;
+    }
+
+    #status-title.finished {
+      color: #ffe082;
+    }
+
+    #status-sub {
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 16px;
+      letter-spacing: 0.08em;
+      color: rgba(244, 247, 251, 0.88);
+      text-transform: uppercase;
+    }
+
+    #status-hint {
+      margin-top: 10px;
+      font-size: 14px;
+      letter-spacing: 0.06em;
+      color: rgba(244, 247, 251, 0.76);
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(10, 16, 24, 0.52);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+    }
+
+    /* Loading & error notice */
+    #loading-overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: #0e1620;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 14px;
+      color: rgba(235, 242, 250, 0.85);
+      z-index: 40;
+      transition: opacity 220ms ease;
+    }
+
+    #loading-overlay.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    /* Debug overlays: H (heightfield) and M (top-down map) */
+    .debug-panel {
+      position: fixed;
+      top: 20px;
+      left: 20px;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px;
+      border-radius: 12px;
+      background: rgba(10, 15, 22, 0.86);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      z-index: 30;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+    }
+
+    .debug-panel.visible {
+      display: flex;
+    }
+
+    .debug-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 12px;
+      color: rgba(232, 240, 250, 0.9);
+    }
+
+    .debug-badge {
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.12);
+      font-weight: 600;
+    }
+
+    .debug-canvas {
+      width: 320px;
+      height: 320px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      image-rendering: pixelated;
+      cursor: crosshair;
+      background: #000;
+    }
+
+    .debug-meta {
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 11px;
+      line-height: 1.5;
+      color: rgba(205, 220, 236, 0.82);
+      max-width: 320px;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+
+  <!-- Minimal HUD: timer only -->
+  <div id="hud-timer">0:00</div>
+
+  <!-- Crash / Finish Overlay -->
+  <div id="status-overlay" aria-live="polite">
+    <div id="status-title">CRASHED</div>
+    <div id="status-sub"></div>
+    <div id="status-hint">Press R to restart</div>
+  </div>
+
+  <!-- H Debug View: Raw 16-bit Heightfield Grayscale -->
+  <div id="debug-height" class="debug-panel">
+    <div class="debug-header">
+      <span>HEIGHTFIELD (height.r16)</span>
+      <span class="debug-badge">H</span>
+    </div>
+    <canvas id="debug-height-canvas" class="debug-canvas" width="512" height="512"></canvas>
+    <div id="debug-height-meta" class="debug-meta"></div>
+  </div>
+
+  <!-- M Debug View: Top-Down Navigation & Placement Map -->
+  <div id="debug-map" class="debug-panel">
+    <div class="debug-header">
+      <span>TOP-DOWN MAP (START / FINISH / CRAFT)</span>
+      <span class="debug-badge">M</span>
+    </div>
+    <canvas id="debug-map-canvas" class="debug-canvas" width="384" height="384"></canvas>
+    <div id="debug-map-meta" class="debug-meta"></div>
+  </div>
+
+  <!-- Loading Overlay -->
+  <div id="loading-overlay">
+    <div id="loading-text">Loading terrain &amp; shaders…</div>
+  </div>
+
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
