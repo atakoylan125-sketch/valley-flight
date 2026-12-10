@@ -6,6 +6,7 @@ terrain/height_16bit.png
 terrain/originals/
 terrain/masks/
 terrain/source/
+judge-input/
 *.zip
 node_modules/
 .DS_Store

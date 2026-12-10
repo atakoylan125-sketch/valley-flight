@@ -4,10 +4,11 @@ import * as THREE from "./vendor/three/three.module.min.js";
 // TUNING CONSTANTS — adjust gameplay feel, world scale, and placement here
 // ============================================================================
 const CONFIG = {
-  // Default demo terrain folder (web-optimized 2048px textures + 2048px height.r16, < 10 MB total)
+  // Default demo terrain folder (web-optimized 2048px textures + 2048px height.r16 + 1024px packed masks, < 12 MB total)
   TERRAIN_DIR: "./terrain",
   COLOR_MAP_FILE: "colour_satellite.jpg",
   NORMAL_MAP_FILE: "normal.jpg", // falls back to normal.png if absent
+  MASKS_FILE: "masks_packed.webp", // R=occlusion, G=wear, B=deposit, A=flow (auto-packed for dropped zips too)
   HEIGHT_BYTE_ORDER: "little",   // Confirmed in terrain.json & terrabanana src/export/bundle.js:45,62
 
   // Real-world dimensions from terrain.json (updated dynamically per loaded terrain)
@@ -314,20 +315,23 @@ function loadImageOptional(url) {
 // ============================================================================
 // THREE.JS SCENE & SHADER SETUP
 // ============================================================================
+const isCaptureMode = new URLSearchParams(window.location.search).get("capture") === "v1.1";
+
 const renderer = new THREE.WebGLRenderer({
   canvas,
   antialias: true,
   powerPreference: "high-performance",
+  preserveDrawingBuffer: isCaptureMode,
 });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(isCaptureMode ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(isCaptureMode ? 1920 : window.innerWidth, isCaptureMode ? 1080 : window.innerHeight, !isCaptureMode);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.NoToneMapping;
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(
   60,
-  window.innerWidth / window.innerHeight,
+  isCaptureMode ? 1920 / 1080 : window.innerWidth / window.innerHeight,
   0.8,
   CONFIG.WORLD_SIZE * 5
 );
@@ -353,7 +357,11 @@ let ringShaderSrcCached = "";
 let terrainMesh = null;
 let activeColorTex = null;
 let activeNormalTex = null;
+let activeMasksTex = null;
+let activeShadowTex = null;
 let fallbackNormalTex = null;
+let fallbackMasksTex = null;
+let fallbackShadowTex = null;
 
 function buildSkyMaterial(bundledSkyGlsl) {
   skyUniforms = {
@@ -442,21 +450,31 @@ function buildCloudMaterial(bundledCloudsGlsl) {
   });
 }
 
-function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex) {
+function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex, masksTex, shadowTex) {
   if (!fallbackNormalTex) {
     fallbackNormalTex = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
     fallbackNormalTex.needsUpdate = true;
+  }
+  if (!fallbackMasksTex) {
+    // Default masks: R=255 (open occlusion), G=0 (wear), B=0 (deposit), A=0 (flow)
+    fallbackMasksTex = new THREE.DataTexture(new Uint8Array([255, 0, 0, 0]), 1, 1);
+    fallbackMasksTex.needsUpdate = true;
+  }
+  if (!fallbackShadowTex) {
+    fallbackShadowTex = new THREE.DataTexture(new Uint8Array([255]), 1, 1, THREE.RedFormat);
+    fallbackShadowTex.needsUpdate = true;
   }
 
   terrainUniforms = {
     uColorMap: { value: colorTex },
     uNormalMap: { value: normalTex || fallbackNormalTex },
+    uMasksMap: { value: masksTex || fallbackMasksTex },
+    uShadowMap: { value: shadowTex || fallbackShadowTex },
     uHasNormalMap: { value: normalTex ? 1.0 : 0.0 },
     uNormalStrength: { value: CONFIG.NORMAL_MAP_STRENGTH },
     uNormalFlipY: { value: CONFIG.NORMAL_MAP_FLIP_Y ? -1.0 : 1.0 },
     uCamPos: { value: new THREE.Vector3() },
     uSunDir: { value: sunDir.clone() },
-    uCeilingY: { value: cloudCeilingY },
     uFrame: { value: 0 },
   };
 
@@ -478,12 +496,13 @@ function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex) {
     fragmentShader: `
       uniform sampler2D uColorMap;
       uniform sampler2D uNormalMap;
+      uniform sampler2D uMasksMap;
+      uniform sampler2D uShadowMap;
       uniform float uHasNormalMap;
       uniform float uNormalStrength;
       uniform float uNormalFlipY;
       uniform vec3 uCamPos;
       uniform vec3 uSunDir;
-      uniform float uCeilingY;
       uniform int uFrame;
       in vec2 vUv;
       in vec3 vWorldPos;
@@ -492,6 +511,8 @@ function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex) {
       ${bundledTerrainGlsl}
       void main() {
         vec3 albedoSrgb = texture(uColorMap, vUv).rgb;
+        vec4 packedMasks = texture(uMasksMap, vUv);
+        float sunShadow = texture(uShadowMap, vUv).r;
         vec3 worldN = normalize(vVertexNormal);
         if (uHasNormalMap > 0.5) {
           vec3 mapN = texture(uNormalMap, vUv).xyz * 2.0 - 1.0;
@@ -505,10 +526,11 @@ function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex) {
         vec3 col = evalTerrain(
           albedoSrgb,
           worldN,
+          packedMasks,
+          sunShadow,
           vWorldPos,
           uCamPos,
           uSunDir,
-          uCeilingY,
           gl_FragCoord.xy,
           uFrame
         );
@@ -516,6 +538,75 @@ function buildTerrainMaterial(bundledTerrainGlsl, colorTex, normalTex) {
       }
     `,
   });
+}
+
+function buildShadowDataTexture(shadowBytes, shadowSize) {
+  if (!shadowBytes || !shadowSize) return null;
+  const tex = new THREE.DataTexture(
+    shadowBytes,
+    shadowSize,
+    shadowSize,
+    THREE.RedFormat,
+    THREE.UnsignedByteType
+  );
+  tex.flipY = true; // Row 0 = North (-Z) = vUv.y = 1, matching height.r16 & image textures
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+async function packCustomMasksTexture(maskBlobs) {
+  if (!maskBlobs) return null;
+  const keysList = ["occlusion", "wear", "deposit", "flow"];
+  const hasAny = keysList.some((k) => Boolean(maskBlobs[k]));
+  if (!hasAny) return null;
+
+  const size = 1024;
+  const c = document.createElement("canvas");
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  const packed = new Uint8Array(size * size * 4);
+  // Defaults: R=255 (open AO), G=0, B=0, A=0
+  for (let i = 0; i < size * size; i++) {
+    packed[i * 4] = 255;
+  }
+
+  for (let ch = 0; ch < 4; ch++) {
+    const entry = maskBlobs[keysList[ch]];
+    if (!entry) continue;
+    const blob = new Blob([entry.bytes], { type: entry.mime });
+    const url = URL.createObjectURL(blob);
+    try {
+      const img = await loadImageOptional(url);
+      if (img) {
+        ctx.clearRect(0, 0, size, size);
+        ctx.drawImage(img, 0, 0, size, size);
+        const px = ctx.getImageData(0, 0, size, size).data;
+        for (let i = 0; i < size * size; i++) {
+          packed[i * 4 + ch] = px[i * 4];
+        }
+      }
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  const tex = new THREE.DataTexture(packed, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.flipY = true;
+  tex.premultiplyAlpha = false;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 function buildTerrainGeometry() {
@@ -534,7 +625,7 @@ function buildTerrainGeometry() {
   return geom;
 }
 
-function configureTerrainTextures(colorTex, normalTex) {
+function configureTerrainTextures(colorTex, normalTex, masksTex) {
   const maxAniso = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
   colorTex.colorSpace = THREE.NoColorSpace;
   colorTex.anisotropy = maxAniso;
@@ -547,22 +638,33 @@ function configureTerrainTextures(colorTex, normalTex) {
     normalTex.wrapS = THREE.ClampToEdgeWrapping;
     normalTex.wrapT = THREE.ClampToEdgeWrapping;
   }
+
+  if (masksTex) {
+    masksTex.colorSpace = THREE.NoColorSpace;
+    masksTex.premultiplyAlpha = false;
+    masksTex.anisotropy = maxAniso;
+    masksTex.wrapS = THREE.ClampToEdgeWrapping;
+    masksTex.wrapT = THREE.ClampToEdgeWrapping;
+  }
 }
 
-function mountTerrain(colorTex, normalTex) {
-  configureTerrainTextures(colorTex, normalTex);
+function mountTerrain(colorTex, normalTex, masksTex, shadowTex) {
+  configureTerrainTextures(colorTex, normalTex, masksTex);
 
   if (terrainMesh) {
     terrainMesh.geometry.dispose();
     terrainMesh.geometry = buildTerrainGeometry();
     if (activeColorTex && activeColorTex !== colorTex) activeColorTex.dispose();
     if (activeNormalTex && activeNormalTex !== normalTex) activeNormalTex.dispose();
+    if (activeMasksTex && activeMasksTex !== masksTex) activeMasksTex.dispose();
+    if (activeShadowTex && activeShadowTex !== shadowTex) activeShadowTex.dispose();
     terrainUniforms.uColorMap.value = colorTex;
     terrainUniforms.uNormalMap.value = normalTex || fallbackNormalTex;
+    terrainUniforms.uMasksMap.value = masksTex || fallbackMasksTex;
+    terrainUniforms.uShadowMap.value = shadowTex || fallbackShadowTex;
     terrainUniforms.uHasNormalMap.value = normalTex ? 1.0 : 0.0;
-    terrainUniforms.uCeilingY.value = cloudCeilingY;
   } else {
-    const mat = buildTerrainMaterial(terrainShaderSrcCached, colorTex, normalTex);
+    const mat = buildTerrainMaterial(terrainShaderSrcCached, colorTex, normalTex, masksTex, shadowTex);
     terrainMesh = new THREE.Mesh(buildTerrainGeometry(), mat);
     terrainMesh.frustumCulled = false;
     scene.add(terrainMesh);
@@ -570,6 +672,8 @@ function mountTerrain(colorTex, normalTex) {
 
   activeColorTex = colorTex;
   activeNormalTex = normalTex;
+  activeMasksTex = masksTex;
+  activeShadowTex = shadowTex;
   if (cloudUniforms) {
     cloudUniforms.uCeilingY.value = cloudCeilingY;
   }
@@ -1004,10 +1108,11 @@ function updateCheckpointRingVisuals(dt) {
 
       r.rimMat.color.copy(r.baseColor).lerp(r.missedColor, r.missedCur);
       if (r.passFlash > 0.01) {
-        r.rimMat.color.lerp(new THREE.Color(1, 0.98, 0.9), r.passFlash * 0.85);
+        r.rimMat.color.lerp(new THREE.Color(1, 0.98, 0.9), r.passFlash * 0.75);
       }
-      const rimAlpha = (0.12 + 0.58 * r.emphasisCur) * (1 - r.missedCur * 0.65) * r.fadeOut;
-      r.rimMat.opacity = clamp(rimAlpha + r.passFlash * 0.5, 0, 0.95);
+      // Subtle additive rim keeps near rings richly coloured instead of clipping solid white
+      const rimAlpha = (0.05 + 0.24 * r.emphasisCur) * (1 - r.missedCur * 0.65) * r.fadeOut;
+      r.rimMat.opacity = clamp(rimAlpha + r.passFlash * 0.45, 0, 0.72);
     }
   }
 }
@@ -1291,59 +1396,67 @@ function resetRun() {
 }
 
 /**
- * Gentle scenic orbit & gliding cat shown live behind Title / Valley Found / About screens.
+ * Wide alpine canyon vista shown live behind Title / Valley Found / About screens:
+ * frames open sky, clouds, sunlit & shadowed canyon depth layers, and the gliding cat.
  */
 function updateOrbitBackdrop(t) {
   if (!heightData || !aircraft) return;
-  // Center the scenic showcase near the dramatic mid-valley corridor
-  const focusU = (CONFIG.START_POS.u * 0.62 + CONFIG.FINISH_POS.u * 0.38);
-  const focusV = (CONFIG.START_POS.v * 0.62 + CONFIG.FINISH_POS.v * 0.38);
-  const centerW = uvToWorld(focusU, focusV);
+  const startW = uvToWorld(CONFIG.START_POS.u, CONFIG.START_POS.v);
+  const finW = uvToWorld(CONFIG.FINISH_POS.u, CONFIG.FINISH_POS.v);
 
-  const orbitR = 145;
-  const angle = t * 0.14;
-  const cx = centerW.x + Math.cos(angle) * orbitR;
-  const cz = centerW.z + Math.sin(angle) * orbitR * 0.65;
+  // Direction down the main valley from start toward finish
+  let dx = finW.x - startW.x;
+  let dz = finW.z - startW.z;
+  const len = Math.hypot(dx, dz) || 1;
+  dx /= len;
+  dz /= len;
+  const rx = -dz;
+  const rz = dx;
+
+  // Position cat cleanly above the wide canyon opening looking straight down the sunlit/shadowed gorge
+  // (placed ahead of Ring #1 so no foreground ring slices across the bottom corner)
+  const along = 0.04 + 0.03 * Math.sin(t * 0.12);
+  const sway = Math.sin(t * 0.22) * 24;
+  const cx = startW.x + dx * (len * along) + rx * sway;
+  const cz = startW.z + dz * (len * along) + rz * sway;
   const groundBelowCat = sampleMaxTerrainFootprint(cx, cz, 24);
   const cy = clamp(
-    Math.max(groundBelowCat + 68, maxTerrainHeight * 0.38),
-    groundBelowCat + 42,
-    cloudCeilingY - 48
+    Math.max(groundBelowCat + 104, maxTerrainHeight * 0.46),
+    groundBelowCat + 86,
+    cloudCeilingY - 62
   );
 
-  // Tangent direction of the cat's gentle soaring oval
-  const vx = -Math.sin(angle) * orbitR;
-  const vz = Math.cos(angle) * orbitR * 0.65;
-  const catYaw = Math.atan2(-vx, -vz);
+  // Cat faces slightly angled down the valley axis with graceful soaring bank
+  const catYaw = Math.atan2(-dx, -dz) + Math.cos(t * 0.22) * 0.12;
 
   craftPos.set(cx, cy, cz);
   yaw = catYaw;
-  pitch = Math.sin(t * 0.45) * 0.05;
-  bankAngle = 0.24; // gentle graceful soaring bank
-  tailLag = 0.26;
+  pitch = 0.02 + Math.sin(t * 0.35) * 0.03;
+  bankAngle = -Math.cos(t * 0.22) * 0.18;
+  tailLag = -Math.cos(t * 0.22) * 0.22;
 
   aircraft.position.copy(craftPos);
   aircraft.rotation.order = "YXZ";
   aircraft.rotation.set(pitch, yaw, bankAngle);
 
-  // Slow cinematic camera drifting behind & slightly off-quarter of the soaring cat
-  const camAng = t * 0.11;
+  // Wide elevated vista camera looking slightly above horizon so sky, clouds & layered ridges fill upper frame
   const fx = -Math.sin(catYaw);
   const fz = -Math.cos(catYaw);
-  const rx = Math.cos(catYaw);
-  const rz = -Math.sin(catYaw);
-  const sideBias = Math.sin(camAng) * 14;
-  const backDist = 20 + Math.cos(camAng) * 4;
+  const crx = Math.cos(catYaw);
+  const crz = -Math.sin(catYaw);
+  const sideBias = -7.5 + Math.sin(t * 0.14) * 5.0;
+  const backDist = 23.5;
 
   camPos.set(
-    cx - fx * backDist + rx * sideBias,
-    cy + 5.8 + Math.sin(t * 0.25) * 2.2,
-    cz - fz * backDist + rz * sideBias
+    cx - fx * backDist + crx * sideBias,
+    cy + 3.2 + Math.sin(t * 0.2) * 1.4,
+    cz - fz * backDist + crz * sideBias
   );
   const camGround = sampleMaxTerrainFootprint(camPos.x, camPos.z, 8);
-  camPos.y = clamp(Math.max(camPos.y, camGround + 16), camGround + 12, cloudCeilingY - 8);
+  camPos.y = clamp(Math.max(camPos.y, camGround + 22), camGround + 18, cloudCeilingY - 14);
 
-  camLookTarget.set(cx + fx * 36, cy - 2.0, cz + fz * 36);
+  // Look far down the canyon slightly upward (+14 u) to open up the sky & clouds above the mountain walls
+  camLookTarget.set(cx + fx * 190, cy + 12.0, cz + fz * 190);
   camera.position.copy(camPos);
   camera.lookAt(camLookTarget);
 }
@@ -1526,6 +1639,7 @@ async function handleZipFile(file) {
           fileName: file.name,
           worldSize: CONFIG.WORLD_SIZE,
           ringCount: CONFIG.CHECKPOINT_COUNT,
+          sunDir: CONFIG.SUN_DIRECTION,
         },
         [buffer]
       );
@@ -1549,11 +1663,13 @@ async function handleZipFile(file) {
     }
 
     const texLoader = new THREE.TextureLoader();
-    const [colorTex, normalTex, backdropImg] = await Promise.all([
+    const [colorTex, normalTex, masksTex, backdropImg] = await Promise.all([
       loadTextureOptional(texLoader, colorUrl, true),
       normalUrl ? loadTextureOptional(texLoader, normalUrl, false) : Promise.resolve(null),
+      packCustomMasksTexture(result.maskBlobs),
       loadImageOptional(colorUrl),
     ]);
+    const shadowTex = buildShadowDataTexture(result.shadowBytes, result.shadowSize);
 
     // Apply custom terrain data & discovered route
     heightData = result.heightData;
@@ -1574,7 +1690,7 @@ async function handleZipFile(file) {
     mapBackdropImage = backdropImg;
 
     recomputeHeightStats();
-    mountTerrain(colorTex, normalTex);
+    mountTerrain(colorTex, normalTex, masksTex, shadowTex);
     mountCheckpointRings(result.route.rings);
     hideProgress();
     isProcessingZip = false;
@@ -1947,10 +2063,7 @@ window.addEventListener("resize", () => {
 // ============================================================================
 let lastTs = performance.now();
 
-function animate(now) {
-  requestAnimationFrame(animate);
-  const dt = Math.min((now - lastTs) / 1000, 0.05);
-  lastTs = now;
+function stepAndRender(dt, inputOverride = null) {
   frameCount += 1;
 
   if (gameState === "title" || gameState === "valley_preview") {
@@ -1961,10 +2074,10 @@ function animate(now) {
     elapsedRunTime += dt;
     hudClock.textContent = formatTimer(elapsedRunTime);
 
-    const left = keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0;
-    const right = keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0;
-    const up = keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0;
-    const down = keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0;
+    const left = inputOverride ? (inputOverride.left ? 1 : 0) : (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+    const right = inputOverride ? (inputOverride.right ? 1 : 0) : (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0);
+    const up = inputOverride ? (inputOverride.up ? 1 : 0) : (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0);
+    const down = inputOverride ? (inputOverride.down ? 1 : 0) : (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
 
     const turnInput = left - right;
     const rawPitchInput = up - down;
@@ -2112,6 +2225,13 @@ function animate(now) {
   renderer.render(scene, camera);
 }
 
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min((now - lastTs) / 1000, 0.05);
+  lastTs = now;
+  stepAndRender(dt);
+}
+
 // ============================================================================
 // BOOTSTRAP
 // ============================================================================
@@ -2139,6 +2259,7 @@ async function init() {
 
     const colorUrl = `${CONFIG.TERRAIN_DIR}/${CONFIG.COLOR_MAP_FILE}`;
     const normalUrl = `${CONFIG.TERRAIN_DIR}/${CONFIG.NORMAL_MAP_FILE}`;
+    const masksUrl = `${CONFIG.TERRAIN_DIR}/${CONFIG.MASKS_FILE}`;
     const texLoader = new THREE.TextureLoader();
 
     setProgress(0.45, "Loading heightfield & maps…");
@@ -2151,6 +2272,7 @@ async function init() {
       ,
       colorTex,
       normalTexPrimary,
+      masksTex,
       backdropImg,
     ] = await Promise.all([
       fetch("./shaders/sky.glsl").then((r) => {
@@ -2176,6 +2298,7 @@ async function init() {
       loadHeightfieldR16(`${CONFIG.TERRAIN_DIR}/height.r16`),
       loadTextureOptional(texLoader, colorUrl, true),
       loadTextureOptional(texLoader, normalUrl, false),
+      loadTextureOptional(texLoader, masksUrl, false),
       loadImageOptional(colorUrl),
     ]);
 
@@ -2185,21 +2308,21 @@ async function init() {
         ? await loadTextureOptional(texLoader, `${CONFIG.TERRAIN_DIR}/normal.png`, false)
         : null);
 
-    setProgress(0.80, "Placing canyon checkpoints…");
+    setProgress(0.80, "Baking shadows & placing checkpoints…");
     terrainShaderSrcCached = terrainShaderSrc;
     ringShaderSrcCached = ringShaderSrc;
     mapBackdropImage = backdropImg;
     currentTerrainKey = `demo::${gridSize}::${CONFIG.TERRAIN_WORLD_METRES}x${CONFIG.TERRAIN_HEIGHT_METRES}`;
 
-    // Discover the demo mountain's valley route & rhythmic holographic checkpoint rings in the Web Worker
+    // Discover demo mountain's valley route, checkpoints, & baked directional sun shadow map in worker
     const worker = ensureTerrainWorker();
-    const demoRoute = await new Promise((resolve, reject) => {
+    const demoWorkerRes = await new Promise((resolve, reject) => {
       const reqId = `demo_${Date.now()}`;
       const onMsg = (ev) => {
         if (ev.data?.requestId !== reqId) return;
         worker.removeEventListener("message", onMsg);
         if (ev.data.type === "error") reject(new Error(ev.data.message));
-        else resolve(ev.data.route);
+        else resolve(ev.data);
       };
       worker.addEventListener("message", onMsg);
       const copyBuf = heightData.slice().buffer;
@@ -2212,10 +2335,14 @@ async function init() {
           worldSize: CONFIG.WORLD_SIZE,
           heightScale: CONFIG.HEIGHT_SCALE,
           ringCount: CONFIG.CHECKPOINT_COUNT,
+          sunDir: CONFIG.SUN_DIRECTION,
         },
         [copyBuf]
       );
     });
+
+    const demoRoute = demoWorkerRes.route;
+    const shadowTex = buildShadowDataTexture(demoWorkerRes.shadowBytes, demoWorkerRes.shadowSize);
 
     CONFIG.CLOUD_CEILING_RATIO = demoRoute.cloudCeilingRatio;
     CONFIG.START_POS = demoRoute.startPos;
@@ -2248,8 +2375,8 @@ async function init() {
 
     mountCheckpointRings(demoRoute.rings);
 
-    // 4. Mount demo terrain mesh
-    mountTerrain(colorTex, normalTex);
+    // 4. Mount demo terrain mesh with packed masks + baked sun self-shadow map
+    mountTerrain(colorTex, normalTex, masksTex, shadowTex);
 
     // Start live orbiting title backdrop immediately
     isDemoReady = true;
@@ -2281,11 +2408,123 @@ async function init() {
     };
 
     lastTs = performance.now();
+    if (isCaptureMode) {
+      await runDeterministicCapture1080p();
+      return;
+    }
     requestAnimationFrame(animate);
   } catch (err) {
     console.error("[Valley Flight] Initialization failed:", err);
     setProgress(1, `Error: ${err.message}`);
   }
+}
+
+/**
+ * Deterministic 1920x1080 direct-WebGL-canvas capture runner (?capture=v1.1).
+ * Steps the simulation at exact fixed dt = 1/30 s (33.333 ms) and posts raw PNGs from canvas.toBlob()
+ * to the local dev capture endpoint so judge-input/v1.1/ gets true 1920x1080 stills & exact 1/30 s frames.
+ */
+async function runDeterministicCapture1080p() {
+  const DT = 1 / 30;
+  renderer.setPixelRatio(1);
+  renderer.setSize(1920, 1080, false);
+  camera.aspect = 1920 / 1080;
+  camera.updateProjectionMatrix();
+
+  const saveCanvas = async (relName) => {
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    const res = await fetch(`/__capture?file=${encodeURIComponent(relName)}`, {
+      method: "POST",
+      headers: { "Content-Type": "image/png" },
+      body: blob,
+    });
+    if (!res.ok) throw new Error(`Capture save failed for ${relName}: HTTP ${res.status}`);
+  };
+
+  const stepN = (n, input = null) => {
+    for (let i = 0; i < n; i++) stepAndRender(DT, input);
+  };
+
+  const placeBeforeRing = (ringIdx, distBehind) => {
+    resetCheckpointRings();
+    const r = checkpointRings[clamp(ringIdx, 0, checkpointRings.length - 1)];
+    nextRingIndex = r.index;
+    ringsPassed = r.index;
+    for (let i = 0; i < r.index; i++) {
+      checkpointRings[i].status = "passed";
+      checkpointRings[i].group.visible = false;
+    }
+    updateHudRings();
+    yaw = Math.atan2(-r.forwardX, -r.forwardZ);
+    pitch = 0;
+    yawVel = 0;
+    pitchVel = 0;
+    bankAngle = 0;
+    tailLag = 0;
+    const sx = r.x - r.forwardX * distBehind;
+    const sz = r.z - r.forwardZ * distBehind;
+    const sy = Math.max(r.y, sampleHeightWorld(sx, sz) + 28);
+    craftPos.set(sx, sy, sz);
+    prevCraftPos.copy(craftPos);
+    aircraft.position.copy(craftPos);
+    aircraft.rotation.order = "YXZ";
+    aircraft.rotation.set(0, yaw, 0);
+    camPos.set(sx - r.forwardX * CONFIG.CAMERA_DISTANCE, sy + CONFIG.CAMERA_HEIGHT, sz - r.forwardZ * CONFIG.CAMERA_DISTANCE);
+    camPos.y = Math.max(camPos.y, sampleMaxTerrainFootprint(camPos.x, camPos.z, 4.5) + CONFIG.CAMERA_TERRAIN_MARGIN);
+    camLookTarget.set(sx + r.forwardX * CONFIG.CAMERA_LOOK_AHEAD, sy + 1.5, sz + r.forwardZ * CONFIG.CAMERA_LOOK_AHEAD);
+    camera.position.copy(camPos);
+    camera.lookAt(camLookTarget);
+    gameState = "playing";
+    sideInspectMode = false;
+  };
+
+  // 1. 01_title.png — Wide alpine vista (sky, clouds, sunlit/shadowed canyon depth, gliding cat)
+  gameState = "title";
+  totalTime = 1.2;
+  stepAndRender(DT);
+  await saveCanvas("01_title.png");
+
+  // 2. 02_chase_canyon.png — Deep in the canyon approaching Ring #2 with cast ridge shadows & triplanar rock
+  placeBeforeRing(1, 210);
+  stepN(30); // 1.00s clean approach
+  await saveCanvas("02_chase_canyon.png");
+
+  // 3. 03_passing_ring.png — Cat right at / passing through glowing coloured Ring #3 between tight canyon walls
+  placeBeforeRing(2, 130);
+  stepN(48); // ~1.60s right into Ring #3 rim & glow
+  await saveCanvas("03_passing_ring.png");
+
+  // 4. 04_banking_turn.png — Cat banking hard into a right turn with tail lag in the canyon
+  placeBeforeRing(2, 240);
+  stepN(15);
+  stepN(18, { right: true }); // 0.60s sustained right bank
+  await saveCanvas("04_banking_turn.png");
+
+  // 5. 05_cat_side.png — Close side profile of the cat over the canyon slope & coastal bay
+  resetRun();
+  sideInspectMode = true;
+  stepN(45);
+  await saveCanvas("05_cat_side.png");
+  sideInspectMode = false;
+
+  // 6. 06_wide_fog_clouds.png — Elevated wide alpine panorama showing aerial blue depth, shadows & cloud ceiling
+  resetRun();
+  stepN(34, { up: true });
+  stepN(14, { down: true });
+  stepN(10, { left: true });
+  stepN(16);
+  await saveCanvas("06_wide_fog_clouds.png");
+
+  // 7. Four TRUE consecutive 1/30 s (33.33 ms) fixed-timestep chase-view frames
+  placeBeforeRing(1, 250);
+  stepN(24);
+  for (let f = 0; f < 4; f++) {
+    stepAndRender(DT);
+    await saveCanvas(`frames/frame_0${f}.png`);
+  }
+
+  document.title = "CAPTURE_DONE_V1_1";
+  console.log("[Valley Flight] Captured all 10 true 1920x1080 v1.1 frames cleanly.");
 }
 
 init();

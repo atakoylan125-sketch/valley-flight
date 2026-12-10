@@ -9,8 +9,8 @@ const float SKY_SUN_PIXEL_ANGLE = 0.003;
 vec3 evalHorizonHaze(vec3 rd, vec3 sunDir) {
     float mu = clamp(dot(rd, sunDir), -1.0, 1.0);
     float mie = phaseCornetteShanks(mu, 0.74);
-    vec3 coolHaze = vec3(0.42, 0.56, 0.74);
-    vec3 warmGlow = vec3(1.00, 0.78, 0.52) * (0.28 * mie + 0.14 * pow(max(mu, 0.0), 6.0));
+    vec3 coolHaze = vec3(0.28, 0.46, 0.78);
+    vec3 warmGlow = vec3(0.84, 0.65, 0.42) * (0.18 * mie + 0.08 * pow(max(mu, 0.0), 8.0));
     return coolHaze + warmGlow;
 }
 

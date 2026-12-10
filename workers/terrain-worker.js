@@ -28,6 +28,7 @@ function classifyEntries(allNames) {
   let heightR16 = null;
   let colorCandidates = [];
   let normalCandidates = [];
+  const maskEntries = { occlusion: null, wear: null, deposit: null, flow: null };
 
   for (const raw of allNames) {
     if (isIgnoredZipEntry(raw)) continue;
@@ -48,11 +49,19 @@ function classifyEntries(allNames) {
     const isImg = /\.(jpg|jpeg|png|webp)$/.test(base);
     if (!isImg) continue;
 
+    if (lower.includes("masks/")) {
+      if (/^(occlusion|ao)\./.test(base)) maskEntries.occlusion = raw;
+      else if (/^wear\./.test(base)) maskEntries.wear = raw;
+      else if (/^deposit\./.test(base)) maskEntries.deposit = raw;
+      else if (/^flow\./.test(base)) maskEntries.flow = raw;
+      continue;
+    }
+
     if (!inSub && /(colou?r|satellite|albedo|diffuse)/.test(base)) {
       colorCandidates.push({ raw, score: (depthOf(p) === 0 ? 10 : 5) + (base.includes("satellite") ? 3 : 0) });
     } else if (!inSub && /normal/.test(base)) {
       normalCandidates.push({ raw, score: depthOf(p) === 0 ? 10 : 5 });
-    } else if (inSub && /normal/.test(base) && !lower.includes("masks/")) {
+    } else if (inSub && /normal/.test(base)) {
       normalCandidates.push({ raw, score: 1 });
     }
   }
@@ -65,6 +74,7 @@ function classifyEntries(allNames) {
     heightR16,
     colorMap: colorCandidates[0]?.raw || null,
     normalMap: normalCandidates[0]?.raw || null,
+    masks: maskEntries,
   };
 }
 
@@ -738,19 +748,146 @@ function findBestValleyRoute(heightU16, gridSize, worldSize, heightScale, ringCo
   };
 }
 
+/**
+ * Bakes a 1024x1024 directional soft terrain self-shadow map from heightU16 along sunDir.
+ * Row 0 = North (-Z), Col 0 = West (-X). Returns { size: 1024, data: Uint8Array } (0 = shadow, 255 = lit).
+ */
+function bakeTerrainShadowMap(heightU16, gridSize, worldSize, heightScale, sunDir) {
+  const S = 1024;
+  const hGrid = new Float32Array(S * S);
+  let maxH = 0;
+  const gScale = (gridSize - 1) / (S - 1);
+  for (let y = 0; y < S; y++) {
+    const py = Math.round(y * gScale) * gridSize;
+    const row = y * S;
+    for (let x = 0; x < S; x++) {
+      const h = (heightU16[py + Math.round(x * gScale)] / 65535) * heightScale;
+      hGrid[row + x] = h;
+      if (h > maxH) maxH = h;
+    }
+  }
+
+  const sx = sunDir?.x ?? 0.42;
+  const sy = sunDir?.y ?? 0.44;
+  const sz = sunDir?.z ?? -0.79;
+  const sLen = Math.hypot(sx, sy, sz) || 1;
+  const ux = sx / sLen;
+  const uy = Math.max(sy / sLen, 0.05);
+  const uz = sz / sLen;
+
+  const hLen = Math.hypot(ux, uz) || 1;
+  const stepX = ux / hLen;
+  const stepY = uz / hLen;
+  const cellWorld = worldSize / (S - 1);
+  const risePerCell = (uy / hLen) * cellWorld;
+
+  const raw = new Float32Array(S * S);
+
+  // Bilinear height sampler on the baked SxS grid (eliminates nearest-neighbor shadow acne)
+  const sampleH = (fx, fy) => {
+    const ix = fx | 0;
+    const iy = fy | 0;
+    const tx = fx - ix;
+    const ty = fy - iy;
+    const r0 = iy * S + ix;
+    const r1 = r0 + S;
+    const h00 = hGrid[r0];
+    const h10 = hGrid[r0 + 1];
+    const h01 = hGrid[r1];
+    const h11 = hGrid[r1 + 1];
+    return (h00 + (h10 - h00) * tx) * (1 - ty) + (h01 + (h11 - h01) * tx) * ty;
+  };
+
+  for (let y = 0; y < S; y++) {
+    const row = y * S;
+    for (let x = 0; x < S; x++) {
+      const h0 = hGrid[row + x];
+      // Local slope estimate so steep sunlit faces don't self-shadow on 1-texel height quantization
+      const hx = (x < S - 1 ? hGrid[row + x + 1] : h0) - (x > 0 ? hGrid[row + x - 1] : h0);
+      const hy = (y < S - 1 ? hGrid[row + S + x] : h0) - (y > 0 ? hGrid[row - S + x] : h0);
+      const slopeBias = 1.6 + Math.hypot(hx, hy) * 0.42;
+
+      let maxBlock = 0;
+      let t = 2.5;
+      while (t < 440) {
+        const rayY = h0 + slopeBias + t * risePerCell;
+        if (rayY > maxH) break;
+        const px = x + stepX * t;
+        const py = y + stepY * t;
+        if (px < 0 || px >= S - 1.001 || py < 0 || py >= S - 1.001) break;
+        const hSample = sampleH(px, py);
+        const excess = hSample - rayY;
+        if (excess > 0) {
+          const penumbra = 5.5 + t * 0.11;
+          const block = excess / penumbra;
+          if (block > maxBlock) {
+            maxBlock = block;
+            if (maxBlock >= 1.0) {
+              maxBlock = 1.0;
+              break;
+            }
+          }
+        }
+        t += t < 28 ? 1.5 : t < 120 ? 3.0 : 6.0;
+      }
+      raw[row + x] = 1.0 - maxBlock;
+    }
+  }
+
+  // Two-pass separable 3-tap blur for smooth alpine penumbra without jagged grid edges
+  const tmp = new Float32Array(S * S);
+  const srcBuf = raw;
+  for (let pass = 0; pass < 2; pass++) {
+    for (let y = 0; y < S; y++) {
+      const row = y * S;
+      tmp[row] = srcBuf[row];
+      tmp[row + S - 1] = srcBuf[row + S - 1];
+      for (let x = 1; x < S - 1; x++) {
+        tmp[row + x] = 0.25 * srcBuf[row + x - 1] + 0.5 * srcBuf[row + x] + 0.25 * srcBuf[row + x + 1];
+      }
+    }
+    for (let y = 0; y < S; y++) {
+      const ym = y > 0 ? (y - 1) * S : 0;
+      const y0 = y * S;
+      const yp = y < S - 1 ? (y + 1) * S : (S - 1) * S;
+      for (let x = 0; x < S; x++) {
+        srcBuf[y0 + x] = 0.25 * tmp[ym + x] + 0.5 * tmp[y0 + x] + 0.25 * tmp[yp + x];
+      }
+    }
+  }
+
+  const out = new Uint8Array(S * S);
+  for (let i = 0; i < S * S; i++) {
+    out[i] = Math.round(Math.max(0, Math.min(1, srcBuf[i])) * 255);
+  }
+
+  return { size: S, data: out };
+}
+
 self.onmessage = (e) => {
   const msg = e.data;
   if (msg.type === "findValley") {
     try {
       const heightU16 = new Uint16Array(msg.buffer);
+      const worldSize = msg.worldSize || 2400;
       const route = findBestValleyRoute(
         heightU16,
         msg.gridSize,
-        msg.worldSize || 2400,
+        worldSize,
         msg.heightScale,
         msg.ringCount || 7
       );
-      self.postMessage({ type: "valleyDone", requestId: msg.requestId, route });
+      const shadow = bakeTerrainShadowMap(heightU16, msg.gridSize, worldSize, msg.heightScale, msg.sunDir);
+      self.postMessage(
+        {
+          type: "valleyDone",
+          requestId: msg.requestId,
+          route,
+          shadowSize: shadow.size,
+          shadowBytes: shadow.data,
+        },
+        [shadow.data.buffer]
+      );
     } catch (err) {
       self.postMessage({
         type: "error",
@@ -798,9 +935,12 @@ self.onmessage = (e) => {
       return;
     }
 
-    postProgress(0.32, "Extracting heightfield & textures…");
+    postProgress(0.32, "Extracting heightfield, maps & masks…");
     const wanted = new Set([picked.terrainJson, picked.heightR16, picked.colorMap]);
     if (picked.normalMap) wanted.add(picked.normalMap);
+    for (const k of ["occlusion", "wear", "deposit", "flow"]) {
+      if (picked.masks[k]) wanted.add(picked.masks[k]);
+    }
 
     const extracted = unzipSync(zipBytes, {
       filter(file) {
@@ -856,18 +996,29 @@ self.onmessage = (e) => {
     const reliefM = Number(terrainJson.heightRangeMetres) || 7125;
     const heightScale = worldSize * (reliefM / worldM);
 
-    postProgress(0.82, "Finding the longest low valley…");
+    postProgress(0.76, "Finding the tightest valley checkpoints…");
     const route = findBestValleyRoute(heightU16, gridSize, worldSize, heightScale, msg.ringCount || 7);
+
+    postProgress(0.88, "Baking mountain sun shadows…");
+    const shadow = bakeTerrainShadowMap(heightU16, gridSize, worldSize, heightScale, msg.sunDir);
 
     // Copy into tightly-sized standalone Uint8Arrays so we never transfer the full 100 MB zip buffer
     // or hit duplicate ArrayBuffer transfer errors on STORED (level 0) zip entries.
     const colorBytes = extracted[picked.colorMap].slice();
     const normalBytes = picked.normalMap ? extracted[picked.normalMap].slice() : null;
+    const maskBlobs = {};
+    const transfers = [heightU16.buffer, colorBytes.buffer, shadow.data.buffer];
+    if (normalBytes) transfers.push(normalBytes.buffer);
+
+    for (const k of ["occlusion", "wear", "deposit", "flow"]) {
+      if (picked.masks[k] && extracted[picked.masks[k]]) {
+        const copy = extracted[picked.masks[k]].slice();
+        maskBlobs[k] = { bytes: copy, mime: mimeForFilename(picked.masks[k]) };
+        transfers.push(copy.buffer);
+      }
+    }
 
     postProgress(1.0, "Valley found");
-
-    const transfers = [heightU16.buffer, colorBytes.buffer];
-    if (normalBytes) transfers.push(normalBytes.buffer);
 
     self.postMessage(
       {
@@ -885,6 +1036,9 @@ self.onmessage = (e) => {
         colorMime: mimeForFilename(picked.colorMap),
         normalBytes,
         normalMime: picked.normalMap ? mimeForFilename(picked.normalMap) : null,
+        maskBlobs,
+        shadowSize: shadow.size,
+        shadowBytes: shadow.data,
         route,
       },
       transfers

@@ -279,43 +279,43 @@ vec4 evalCheckpointRing(
     float ticks = smoothstep(0.15, 0.85, 0.5 + 0.5 * sin(rotAngle * 12.0));
     float reticle = innerReticle * (0.35 + 0.65 * ticks);
 
-    // Semi-transparent holographic inner disc with faint horizontal scanlines & subtle shimmer
+    // Semi-transparent holographic inner disc with readable horizontal scanlines & subtle shimmer
     float insideDisc = 1.0 - smoothstep(0.88, 0.93, r);
     float scanWave = 0.5 + 0.5 * sin(p.y * 58.0 - time * 4.5);
-    float scanlines = mix(0.76, 1.0, scanWave);
+    float scanlines = mix(0.62, 1.0, scanWave);
     float energyNoise = fbm(p * 3.2 + vec2(0.0, -time * 0.45), 3);
     float radialGlow = mix(0.28, 0.85, pow(clamp(r / 0.90, 0.0, 1.0), 1.8));
     float discFill = insideDisc * radialGlow * scanlines * (0.82 + 0.36 * energyNoise);
 
     // Gentle rhythmic pulse (stronger on the active next ring)
     float pulseSpeed = mix(2.0, 3.6, emphasis);
-    float pulse = 1.0 + (0.06 + 0.10 * emphasis) * sin(time * pulseSpeed - r * 3.0);
+    float pulse = 1.0 + (0.05 + 0.08 * emphasis) * sin(time * pulseSpeed - r * 3.0);
 
     // Base holographic colour
     vec3 baseCol = evalHoloPalette(hueT, isFinish);
     vec3 missedGrey = vec3(0.32, 0.35, 0.39);
     vec3 col = mix(baseCol, missedGrey, missed);
 
-    // Dimmer & slightly cooler for rings further down the valley
-    float satLevel = mix(0.62, 1.08, emphasis) * (1.0 - missed * 0.92);
+    // Keep rich hologram hue on near rings instead of blowing out to flat white
+    float satLevel = mix(0.70, 1.18, emphasis) * (1.0 - missed * 0.92);
     col = adjustSaturation(col, satLevel);
 
-    // Luminous rim + holographic core + pass flash burst
-    vec3 rimTint = mix(col, vec3(1.0, 0.98, 0.94), 0.55);
-    float rimEnergy = (outerRim * 1.65 + coreRim * 2.2 + reticle * 0.9) * (0.75 + 0.65 * fresnel + 0.45 * edgeRim);
-    float discEnergy = discFill * (0.36 + 0.52 * fresnel);
+    // Controlled luminous rim (saturated halo + crisp coloured core, never clipped solid white)
+    vec3 rimTint = mix(col, vec3(1.0, 0.98, 0.95), 0.18);
+    float rimEnergy = (outerRim * 0.92 + coreRim * 0.95 + reticle * 0.55) * (0.72 + 0.48 * fresnel + 0.32 * edgeRim);
+    float discEnergy = discFill * (0.34 + 0.45 * fresnel);
 
-    float brightness = mix(0.38, 1.65, emphasis) * (1.0 - missed * 0.55) * pulse;
+    float brightness = mix(0.32, 0.96, emphasis) * (1.0 - missed * 0.55) * pulse;
     vec3 hdr = (col * discEnergy + rimTint * rimEnergy) * brightness;
 
     // Bright white-gold flash upon flying through
-    vec3 flashCol = mix(vec3(1.0, 0.97, 0.88), rimTint, 0.3);
-    hdr += flashCol * (outerRim * 2.5 + insideDisc * 1.4) * passFlash * 2.8;
+    vec3 flashCol = mix(vec3(1.0, 0.97, 0.88), rimTint, 0.35);
+    hdr += flashCol * (outerRim * 1.8 + insideDisc * 1.1) * passFlash * 2.0;
 
-    // Final alpha: crisp glowing rim + airy semi-transparent interior disc
-    float rimAlpha = clamp(outerRim * 0.92 + coreRim * 0.95 + reticle * 0.55, 0.0, 1.0);
-    float discAlpha = clamp(discFill * (0.20 + 0.24 * fresnel) * (0.55 + 0.45 * emphasis), 0.0, 0.48);
-    float baseAlpha = max(rimAlpha * mix(0.34, 0.96, emphasis), discAlpha);
+    // Final alpha: crisp glowing coloured rim + airy semi-transparent interior disc
+    float rimAlpha = clamp(outerRim * 0.86 + coreRim * 0.92 + reticle * 0.52, 0.0, 1.0);
+    float discAlpha = clamp(discFill * (0.20 + 0.24 * fresnel) * (0.55 + 0.45 * emphasis), 0.0, 0.46);
+    float baseAlpha = max(rimAlpha * mix(0.32, 0.92, emphasis), discAlpha);
     baseAlpha = mix(baseAlpha, baseAlpha * 0.52, missed);
     baseAlpha = max(baseAlpha, (outerRim + insideDisc * 0.65) * passFlash);
     float finalAlpha = clamp(baseAlpha * outerEdgeMask * fadeOut, 0.0, 0.98);
